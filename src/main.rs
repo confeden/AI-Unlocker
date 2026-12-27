@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod asar;
-#[cfg(test)]
-mod auth;
 mod background;
+#[cfg(windows)]
+mod browser_web;
 mod canary;
 mod dns;
 mod deactivate;
@@ -34,6 +34,8 @@ mod egress;
 mod elevate;
 mod endpoint;
 mod gate;
+#[cfg(target_os = "linux")]
+mod gemini_linux;
 pub mod group;
 mod group_key;
 mod gui;
@@ -52,21 +54,35 @@ mod net;
 mod netif;
 mod ops;
 mod paid;
+mod paid_bypass;
+#[cfg(target_os = "linux")]
+mod paid_linux;
+#[cfg(target_os = "linux")]
+mod paid_linux_entries;
+#[cfg(target_os = "linux")]
+mod paid_linux_sandbox;
+#[cfg(target_os = "macos")]
+mod paid_macos;
 #[cfg(windows)]
 mod paid_firewall;
 #[cfg(windows)]
 mod paid_ide_hub;
 #[cfg(windows)]
 mod paid_windows;
+mod paid_wsl;
 mod patch_binary;
 mod patch_ide;
+mod portable_log;
 mod portcheck;
 mod proxy;
+#[cfg(windows)]
+mod relay_traffic;
 mod resolvers;
 mod routes;
 mod secret_file;
 mod settings;
 mod stale_env;
+mod telemetry;
 mod tui;
 #[cfg(not(windows))]
 mod unix_update;
@@ -83,6 +99,14 @@ use patch_ide::{is_new_desktop_architecture, patch_desktop, patch_extension_js, 
 
 pub(crate) const APP_NAME: &str = "AI Unlocker";
 
+#[cfg(target_os = "macos")]
+use macos::resources_dir;
+
+#[cfg(not(target_os = "macos"))]
+fn resources_dir(install: &Path) -> PathBuf {
+    install.join("resources")
+}
+
 pub fn clean_input_path(input: &str) -> String {
     let mut s = input.trim();
     if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
@@ -92,6 +116,19 @@ pub fn clean_input_path(input: &str) -> String {
     }
     s = s.trim();
     s = s.trim_matches('"').trim_matches('\'').trim();
+    #[cfg(not(target_os = "windows"))]
+    if let Some(rest) = s.strip_prefix("~/").or_else(|| (s == "~").then_some("")) {
+        if let Ok(home) = env::var("HOME") {
+            if !home.is_empty() {
+                let home = home.trim_end_matches('/');
+                return if rest.is_empty() {
+                    home.to_string()
+                } else {
+                    format!("{home}/{rest}")
+                };
+            }
+        }
+    }
     s.to_string()
 }
 
@@ -109,10 +146,7 @@ fn is_install_root(path: &Path) -> bool {
         return false;
     }
 
-    #[cfg(target_os = "macos")]
-    let resources = macos::resources_dir(path);
-    #[cfg(not(target_os = "macos"))]
-    let resources = path.join("resources");
+    let resources = resources_dir(path);
     if resources.exists() && resources.is_dir() {
         if resources.join("app.asar").exists()
             || resources.join("app").exists()
@@ -124,7 +158,10 @@ fn is_install_root(path: &Path) -> bool {
     // `is_file`, not `exists`: `%LOCALAPPDATA%\agy` is the CLI's *directory*, and
     // an `exists()` check there made the parent-walk treat `%LOCALAPPDATA%` itself
     // as an install root. A launcher/CLI is always a file.
-    if path.join("agy.exe").is_file() || path.join("agy").is_file() {
+    if path.join("agy.exe").is_file()
+        || path.join("agy").is_file()
+        || path.join(".agy-agunlocker-original").is_file()
+    {
         return true;
     }
     if path.join("Antigravity.exe").is_file()
@@ -135,7 +172,8 @@ fn is_install_root(path: &Path) -> bool {
     }
     // Linux/macOS launcher names (no extension).
     #[cfg(not(target_os = "windows"))]
-    if path.join("antigravity").is_file()
+    if path.join("antigravity-app").is_file()
+        || path.join("antigravity").is_file()
         || path.join("Antigravity").is_file()
         || path.join("antigravity-ide").is_file()
     {
@@ -180,6 +218,7 @@ pub fn resolve_install_root(raw: &Path) -> Option<PathBuf> {
         "Antigravity IDE",
         "Antigravity",
         "agy",
+        "bin",
         "Programs\\Antigravity IDE",
         "Programs\\Antigravity",
         "resources",
@@ -244,6 +283,7 @@ fn standard_install_candidates() -> Vec<PathBuf> {
         for name in [
             "Antigravity",
             "Antigravity IDE",
+            "antigravity-app",
             "antigravity",
             "antigravity-ide",
         ] {
@@ -255,6 +295,9 @@ fn standard_install_candidates() -> Vec<PathBuf> {
         let h = PathBuf::from(&home);
         v.push(h.join(".local/share/Antigravity"));
         v.push(h.join(".local/share/Antigravity IDE"));
+        v.push(h.join(".local/share/antigravity-app"));
+        v.push(h.join(".local/share/antigravity"));
+        v.push(h.join(".local/share/antigravity-ide"));
         v.push(h.join("Antigravity"));
         v.push(h.join("Antigravity IDE"));
         // The `agy` CLI: measured at `~/.local/bin/agy` on a real install, so its
@@ -265,16 +308,25 @@ fn standard_install_candidates() -> Vec<PathBuf> {
         v.push(h.join(".agy"));
         v.push(h.join(".local/share/agy/bin"));
         v.push(h.join(".gemini/bin"));
+        v.push(h.join(".gemini/antigravity-cli/bin"));
     }
     // macOS: `.app` bundles in /Applications and ~/Applications; the install
     // root is the bundle's `Contents` (S80).
     #[cfg(target_os = "macos")]
-    v.extend(macos::app_bundles());
+    {
+        v.extend(macos::app_bundles());
+        // A Dock launch does not normally inherit the shell's Homebrew PATH.
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from) {
+            if dir.join("agy").is_file() {
+                v.push(dir);
+            }
+        }
+    }
     v
 }
 
 /// The directory holding the `agy` CLI, found via PATH first and then the common
-/// per-user/system bin dirs. Linux only; returns the dir (an install root once
+/// per-user/system bin dirs. Returns the dir (an install root once
 /// `agy` is in it), not the file.
 #[cfg(not(target_os = "windows"))]
 fn find_agy_dir() -> Option<PathBuf> {
@@ -285,6 +337,11 @@ fn find_agy_dir() -> Option<PathBuf> {
     }
     dirs.push(PathBuf::from(format!("{}/.local/bin", home)));
     dirs.push(PathBuf::from(format!("{}/.agy/bin", home)));
+    dirs.push(PathBuf::from(format!("{}/.gemini/antigravity-cli/bin", home)));
+    #[cfg(target_os = "macos")]
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    #[cfg(target_os = "linux")]
+    dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
     dirs.push(PathBuf::from("/usr/bin"));
     // Never a snap dir: `/snap/bin/agy` is a read-only wrapper, not the real
@@ -441,10 +498,7 @@ pub fn process_install(install: &Path) -> Result<InstallOutcome, String> {
     let bin_summary = patch_all_binaries(install);
     let mut warnings: Vec<String> = Vec::new();
 
-    #[cfg(target_os = "macos")]
-    let resources = macos::resources_dir(install);
-    #[cfg(not(target_os = "macos"))]
-    let resources = install.join("resources");
+    let resources = resources_dir(install);
     let app_dir = resources.join("app");
     let app_asar = resources.join("app.asar");
 
@@ -612,7 +666,7 @@ pub fn vscode_extension_installed() -> bool {
 }
 
 /// `~/.gemini/bin`: the backend of the VS Code extension and of IDE 2.6.0.
-fn is_gemini_bin(install: &Path) -> bool {
+pub(crate) fn is_gemini_bin(install: &Path) -> bool {
     install.file_name().is_some_and(|n| n == "bin")
         && install
             .parent()
@@ -621,6 +675,12 @@ fn is_gemini_bin(install: &Path) -> bool {
 }
 
 pub fn install_label(install: &Path) -> &'static str {
+    #[cfg(windows)]
+    if paid_wsl::is_wsl_path(install)
+        && (install.join("agy").is_file() || install.join(".agy-agunlocker-original").is_file())
+    {
+        return "Antigravity CLI (WSL)";
+    }
     if is_gemini_bin(install) && vscode_extension_installed() {
         "Antigravity для VS Code"
     } else if install.join("agy.exe").is_file() || install.join("agy").is_file() {
@@ -636,15 +696,112 @@ pub fn install_label(install: &Path) -> &'static str {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(code) = browser_web::dispatch() {
+        std::process::exit(code);
+    }
+    #[cfg(target_os = "linux")]
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"chrome-extension://"))
+    {
+        std::process::exit(gemini_linux::tab::native_main());
+    }
+    #[cfg(target_os = "linux")]
+    if env::args_os().nth(1).is_some_and(|arg| arg == gemini_linux::FLAG) {
+        std::process::exit(gemini_linux::run());
+    }
+    #[cfg(target_os = "linux")]
+    if env::args_os().nth(1).is_some_and(|arg| arg == paid_linux_sandbox::INNER_FLAG) {
+        std::process::exit(paid_linux_sandbox::run_inner());
+    }
+    #[cfg(target_os = "linux")]
+    if env::args_os().nth(1).is_some_and(|arg| arg == paid_linux::LAUNCH_FLAG) {
+        std::process::exit(paid_linux::run());
+    }
+    // Forward even --version and --help to agy before handling our own flags.
+    #[cfg(target_os = "macos")]
+    if env::args_os().nth(1).is_some_and(|arg| arg == paid_macos::LAUNCH_FLAG) {
+        std::process::exit(paid_macos::run());
+    }
+    #[cfg(debug_assertions)]
+    if env::args_os().nth(1).is_some_and(|arg| arg == "--check-paid-gateways") {
+        utils::attach_parent_console();
+        let dns_only = env::args_os().nth(2).is_some_and(|arg| arg == "--dns-only");
+        match paid::diagnostic_gateway_hosts(dns_only) {
+            Some(hosts) => println!("{}", hosts.join("\n")),
+            None => {
+                eprintln!("Не удалось получить список шлюзов PAID из DNS");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     #[cfg(not(windows))]
     unix_update::finish_if_requested();
     #[cfg(windows)]
     if let Some(mode) = env::args_os().nth(1) {
+        if mode == "--wsl-gemini-happ" || mode == "--wsl-gemini-free" {
+            use paid_wsl::gemini::Route;
+            let route = if mode == "--wsl-gemini-free" { Route::Group } else { Route::Happ };
+            std::process::exit(paid_wsl::gemini::run(route));
+        }
+        if mode == paid_wsl::WSL_BRIDGE_FLAG {
+            std::process::exit(paid_wsl::run_bridge());
+        }
+        if mode == paid_windows::CHATGPT_LAUNCH_FLAG {
+            if let Err(error) = paid_windows::launch_chatgpt_desktop(env::args().nth(2).as_deref()) {
+                dns_forwarder::log_proxy(&error);
+                utils::message_box(APP_NAME, &error);
+                std::process::exit(1);
+            }
+            return;
+        }
+        if mode == paid_windows::CHATGPT_COCKPIT_RELAUNCH_FLAG {
+            if let Err(error) = paid_windows::launch_chatgpt_cockpit_relaunch() {
+                dns_forwarder::log_proxy(&error);
+                std::process::exit(1);
+            }
+            return;
+        }
+        if mode == paid_windows::CHATGPT_FAMILY_PROBE_FLAG {
+            let mut args = env::args().skip(2);
+            let pipe = args.next();
+            let src = args.next().and_then(|arg| arg.parse().ok());
+            let paid = args.next().and_then(|arg| arg.parse().ok());
+            let result = match (pipe, src, paid) {
+                (Some(pipe), Some(src), Some(paid)) => {
+                    paid_windows::verify_chatgpt_family_probe(&pipe, src, paid)
+                }
+                _ => Err("Неверные параметры проверки семейств PAID.".into()),
+            };
+            if let Err(error) = result {
+                dns_forwarder::log_proxy(&error);
+                std::process::exit(1);
+            }
+            return;
+        }
+        if mode == paid_windows::CHATGPT_VERIFY_OWNER_FLAG {
+            let mut args = env::args().skip(2);
+            let port = args.next().and_then(|arg| arg.parse().ok());
+            let pid = args.next().and_then(|arg| arg.parse().ok());
+            let result = match (port, pid, args.next()) {
+                (Some(port), Some(pid), Some(sid)) => {
+                    paid_windows::verify_chatgpt_owner_worker(port, pid, &sid)
+                }
+                _ => Err("Неверные параметры проверки владельца PAID.".into()),
+            };
+            if let Err(error) = result {
+                dns_forwarder::log_proxy(&error);
+                std::process::exit(1);
+            }
+            return;
+        }
         if mode == "--set-paid-mode" {
             let result = match env::args().nth(2).as_deref() {
                 Some("on") => paid_windows::start(),
                 Some("off") => paid_windows::disable(),
-                _ => Err("Неизвестный режим платной маршрутизации".into()),
+                _ => Err("Неизвестный режим маршрутизации PAID".into()),
             };
             if let Err(error) = result {
                 dns_forwarder::log_proxy(&error);
@@ -655,21 +812,35 @@ fn main() {
         if mode == "--set-paid-apps" {
             let raw = env::args().nth(2).unwrap_or_default();
             let err_file = env::args_os().nth(3).map(PathBuf::from);
-            let result = if raw.trim().eq_ignore_ascii_case("none") || raw.trim().is_empty() {
-                paid_windows::apply_apps(&[])
+            let apps: Vec<_> = if raw.trim().eq_ignore_ascii_case("none") || raw.trim().is_empty() {
+                Vec::new()
             } else {
-                let apps: Vec<_> = raw
-                    .split(',')
+                raw.split(',')
                     .filter_map(crate::paid::PaidApp::from_id)
-                    .collect();
-                paid_windows::apply_apps(&apps)
+                    .collect()
             };
-            if let Err(error) = result {
-                dns_forwarder::log_proxy(&error);
-                if let Some(path) = err_file {
-                    let _ = fs::write(path, &error);
+            let result = paid_windows::check_worker_user(env::args().nth(4).as_deref())
+                .and_then(|()| {
+                    if apps.iter().any(|app| app.is_browser()) {
+                        return Err("Для браузеров подключите расширение на вкладке «Интеграция».".into());
+                    }
+                    paid_windows::apply_apps_with_report(&apps)
+                });
+            match result {
+                Ok(Some(warning)) => {
+                    dns_forwarder::log_proxy(&warning);
+                    if let Some(path) = err_file {
+                        let _ = fs::write(path, &warning);
+                    }
                 }
-                std::process::exit(1);
+                Ok(None) => {}
+                Err(error) => {
+                    dns_forwarder::log_proxy(&error);
+                    if let Some(path) = err_file {
+                        let _ = fs::write(path, &error);
+                    }
+                    std::process::exit(1);
+                }
             }
             return;
         }
@@ -810,5 +981,40 @@ mod tests {
         fs::write(base.join("agy"), b"binary").unwrap();
         assert!(is_install_root(&base));
         fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn resolve_install_root_finds_bin_subfolder_for_cli_parent() {
+        let base = env::temp_dir().join("ag_resolve_bin_sub_test");
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("antigravity-cli").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("agy"), b"binary").unwrap();
+        assert_eq!(
+            resolve_install_root(&base.join("antigravity-cli")),
+            Some(bin.clone())
+        );
+
+        let win_bin = base.join("agy-win").join("bin");
+        fs::create_dir_all(&win_bin).unwrap();
+        fs::write(win_bin.join("agy.exe"), b"binary").unwrap();
+        assert_eq!(
+            resolve_install_root(&base.join("agy-win")),
+            Some(win_bin)
+        );
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn clean_input_path_expands_leading_tilde_only() {
+        let home = env::var("HOME").unwrap();
+        let home_trimmed = home.trim_end_matches('/');
+        assert_eq!(
+            clean_input_path("~/.gemini/antigravity-cli/"),
+            format!("{home_trimmed}/.gemini/antigravity-cli/")
+        );
+        assert_eq!(clean_input_path("'~'"), home_trimmed);
+        assert_eq!(clean_input_path("~other/foo"), "~other/foo");
     }
 }

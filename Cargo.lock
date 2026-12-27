@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "ag_unlocker"
-version = "2.36.0"
+version = "2.43.1"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -183,6 +183,7 @@ dependencies = [
  "hex",
  "jsonc-parser",
  "libc",
+ "mio",
  "obfstr",
  "ratatui",
  "regex",

@@ -19,20 +19,26 @@ pub struct Holder {
     pub path: Option<std::path::PathBuf>,
 }
 
-/// Whether a Windows environment block (`NAME=VALUE\0…\0\0`, UTF-16) has an
-/// entry called `name`. Names compare case-insensitively, as Windows does.
-pub fn block_has_var(block: &[u16], name: &str) -> bool {
+/// Value of `name` in a Windows environment block (`NAME=VALUE\0…\0\0`, UTF-16).
+pub fn block_var_value(block: &[u16], name: &str) -> Option<String> {
     let want: Vec<u16> = name.encode_utf16().chain([u16::from(b'=')]).collect();
     block
         .split(|&c| c == 0)
         .take_while(|entry| !entry.is_empty())
-        .any(|entry| {
-            entry.len() >= want.len()
+        .find_map(|entry| {
+            (entry.len() >= want.len()
                 && entry[..want.len()]
                     .iter()
                     .zip(&want)
-                    .all(|(&a, &b)| fold(a) == fold(b))
+                    .all(|(&a, &b)| fold(a) == fold(b)))
+            .then(|| String::from_utf16_lossy(&entry[want.len()..]))
         })
+}
+
+/// Whether a Windows environment block (`NAME=VALUE\0…\0\0`, UTF-16) has an
+/// entry called `name`. Names compare case-insensitively, as Windows does.
+pub fn block_has_var(block: &[u16], name: &str) -> bool {
+    block_var_value(block, name).is_some()
 }
 
 fn fold(c: u16) -> u16 {
@@ -43,6 +49,16 @@ fn fold(c: u16) -> u16 {
     }
 }
 
+/// One running process with its parent PID, image name, path, and environment block.
+#[derive(Debug, Clone)]
+pub struct ProcessEnv {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub image: String,
+    pub path: Option<std::path::PathBuf>,
+    pub block: Vec<u16>,
+}
+
 /// Every process of this session whose environment holds `name`, except this
 /// one. A process that cannot be opened (another user's, a protected one) is
 /// skipped: it is not ours to restart anyway.
@@ -51,8 +67,8 @@ pub fn holders(name: &str) -> Vec<Holder> {
     let own = std::process::id();
     win::processes()
         .into_iter()
-        .filter(|(pid, _)| *pid != own && *pid != 0)
-        .filter_map(|(pid, image)| {
+        .filter(|(pid, _, _)| *pid != own && *pid != 0)
+        .filter_map(|(pid, _, image)| {
             let (block, path) = win::environment_of(pid)?;
             block_has_var(&block, name).then_some(Holder {
                 pid,
@@ -60,6 +76,33 @@ pub fn holders(name: &str) -> Vec<Holder> {
                 path,
             })
         })
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+pub fn running_processes_with_parent_and_env() -> Vec<ProcessEnv> {
+    let own = std::process::id();
+    win::processes()
+        .into_iter()
+        .filter(|(pid, _, _)| *pid != own && *pid != 0)
+        .filter_map(|(pid, parent_pid, image)| {
+            let (block, path) = win::environment_of(pid)?;
+            Some(ProcessEnv {
+                pid,
+                parent_pid,
+                image,
+                path,
+                block,
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+pub fn running_processes_with_env() -> Vec<(u32, String, Option<std::path::PathBuf>, Vec<u16>)> {
+    running_processes_with_parent_and_env()
+        .into_iter()
+        .map(|p| (p.pid, p.image, p.path, p.block))
         .collect()
 }
 
@@ -153,7 +196,7 @@ mod win {
         }
     }
 
-    pub fn processes() -> Vec<(u32, String)> {
+    pub fn processes() -> Vec<(u32, u32, String)> {
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap.is_null() || snap == INVALID_HANDLE {
             return Vec::new();
@@ -165,7 +208,7 @@ mod win {
         let mut ok = unsafe { Process32FirstW(snap.0, &mut e) };
         while ok != 0 {
             let len = e.exe.iter().position(|&c| c == 0).unwrap_or(e.exe.len());
-            out.push((e.pid, String::from_utf16_lossy(&e.exe[..len])));
+            out.push((e.pid, e.parent, String::from_utf16_lossy(&e.exe[..len])));
             ok = unsafe { Process32NextW(snap.0, &mut e) };
         }
         out
@@ -259,6 +302,11 @@ mod tests {
     fn finds_the_variable_in_any_case() {
         let b = block(&["PATH=C:\\x", "ag_ls_proxy=http://127.0.0.1:53129"]);
         assert!(block_has_var(&b, "AG_LS_PROXY"));
+        assert_eq!(
+            block_var_value(&b, "AG_LS_PROXY").as_deref(),
+            Some("http://127.0.0.1:53129")
+        );
+        assert_eq!(block_var_value(&b, "MISSING"), None);
     }
 
     #[test]

@@ -5,6 +5,10 @@
 use std::path::{Path, PathBuf};
 
 pub fn run(manual: &[PathBuf]) -> Vec<String> {
+    #[cfg(windows)]
+    if let Err(error) = crate::paid_windows::check_paid_cleanup() {
+        return vec![error];
+    }
     if let Err(e) = stop_services() {
         return vec![e];
     }
@@ -23,10 +27,23 @@ pub fn run(manual: &[PathBuf]) -> Vec<String> {
     if !errors.is_empty() {
         return errors;
     }
+    #[cfg(target_os = "linux")]
+    {
+        let errors = crate::paid_linux_entries::restore(&targets);
+        if !errors.is_empty() {
+            return errors;
+        }
+    }
     #[cfg(windows)]
-    if crate::paid::enabled() {
-        if let Err(error) = crate::paid_windows::clean() {
+    {
+        if let Err(error) = crate::browser_web::set_mode(crate::browser_web::Mode::Off) {
             return vec![error];
+        }
+        let _ = crate::paid_windows::configure_gemini_desktop_free(false, 0);
+        if crate::paid::enabled() || crate::paid_windows::has_paid_policy_state() {
+            if let Err(error) = crate::paid_windows::clean() {
+                return vec![error];
+            }
         }
     }
     std::thread::scope(|scope| {
@@ -41,6 +58,14 @@ pub fn run(manual: &[PathBuf]) -> Vec<String> {
             }
         }
     });
+    if errors.is_empty() {
+        if let Err(e) = crate::telemetry::revert_claude() {
+            errors.push(e);
+        }
+        if let Err(e) = crate::telemetry::revert_vscode() {
+            errors.push(e);
+        }
+    }
     if errors.is_empty() {
         for dir in [
             crate::background::install_dir(),
@@ -70,6 +95,7 @@ fn stop_services() -> Result<(), String> {
     // Restore the shortcut and clear legacy IFEO filters before removing helpers.
     crate::launch_guard::restore_shortcut()?;
     crate::launch_guard::uninstall()?;
+    crate::background::clear_run_keys();
     ps(r#"
 foreach ($root in @('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\Antigravity.exe',
                     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\Antigravity.exe')) {
@@ -193,10 +219,7 @@ fn revert_install(inst: &Path) -> Vec<String> {
         errors.push(e);
     }
     if errors.is_empty() {
-        #[cfg(target_os = "macos")]
-        let resources = crate::macos::resources_dir(inst);
-        #[cfg(not(target_os = "macos"))]
-        let resources = inst.join("resources");
+        let resources = crate::resources_dir(inst);
         let backup = resources.join("app.asar.bak");
         if backup.exists() {
             if let Err(e) = std::fs::remove_file(&backup) {
@@ -232,8 +255,35 @@ fn remove_owned_dir(path: &Path) -> Result<(), String> {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(format!("Отказ от удаления ссылки: {}", path.display()))
         }
+        #[cfg(windows)]
+        Ok(meta) if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 => {
+            // Directory junctions must never be traversed during partial cleanup.
+            Err(format!("Отказ от удаления ссылки: {}", path.display()))
+        }
+        #[cfg(windows)]
+        Ok(_) if path == crate::dns_forwarder::log_dir() && crate::browser_web::root().is_dir() => {
+            remove_except_extension(path).map_err(|e| format!("{}: {e}", path.display()))
+        }
         Ok(_) => std::fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display())),
     }
+}
+
+/// Unpacked extensions are loaded from their original folder on every browser
+/// start. Keep this one disabled installation and remove the other owned state.
+#[cfg(windows)]
+fn remove_except_extension(path: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_name().eq_ignore_ascii_case("web-extension") {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -279,6 +329,22 @@ mod tests {
             "a lost backup must prevent a clean success"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disabled_extension_survives_full_deactivation() {
+        let root = std::env::temp_dir().join(format!("aiu-web-deactivate-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let package = root.join("web-extension/chromium");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("manifest.json"), b"keep").unwrap();
+        std::fs::write(root.join("settings.json"), b"remove").unwrap();
+        remove_except_extension(&root).unwrap();
+        assert_eq!(std::fs::read(package.join("manifest.json")).unwrap(), b"keep");
+        assert!(!root.join("settings.json").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

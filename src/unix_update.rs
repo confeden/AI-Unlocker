@@ -16,6 +16,19 @@ const PLATFORM: &str = "linux";
 const INSTALLER: &str = "Установить.command";
 #[cfg(not(target_os = "macos"))]
 const INSTALLER: &str = "install.sh";
+#[cfg(target_os = "macos")]
+const PAYLOAD_EXE: &str = "AI Unlocker.app/Contents/MacOS/ag_unlocker";
+#[cfg(not(target_os = "macos"))]
+const PAYLOAD_EXE: &str = "ag_unlocker";
+#[cfg(target_os = "macos")]
+const REQUIRED_PAYLOAD_FILES: &[&str] = &[
+    PAYLOAD_EXE,
+    "AI Unlocker.app/Contents/Info.plist",
+    "AI Unlocker.app/Contents/_CodeSignature/CodeResources",
+    INSTALLER,
+];
+#[cfg(not(target_os = "macos"))]
+const REQUIRED_PAYLOAD_FILES: &[&str] = &[PAYLOAD_EXE, INSTALLER];
 
 fn install_parent() -> Option<PathBuf> {
     let home = || std::env::var_os("HOME").map(PathBuf::from);
@@ -117,7 +130,10 @@ fn run(command: &mut Command, timeout: Duration) -> Result<(), String> {
     }
 }
 
-pub fn prepare(release: &ReleaseInfo) -> Result<PreparedUpdate, String> {
+pub fn prepare_with_progress(
+    release: &ReleaseInfo,
+    on_progress: impl Fn(update::DownloadProgress),
+) -> Result<PreparedUpdate, String> {
     let (asset, digest, bundle) = installer_asset(release)
         .ok_or("Для версии нет проверяемого установщика для этой системы")?;
     let parent = install_parent().ok_or("Не найден каталог установленного AI Unlocker")?;
@@ -132,37 +148,14 @@ pub fn prepare(release: &ReleaseInfo) -> Result<PreparedUpdate, String> {
         handed_off: false,
     };
     let archive = prepared.staging.join("update.tar.gz");
-    run(
-        Command::new("curl")
-            .args([
-                "-q",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--location",
-                "--max-redirs",
-                "4",
-            ])
-            .args([
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-time",
-                "120",
-            ])
-            .arg("--max-filesize")
-            .arg(asset.size.to_string())
-            .arg("--output")
-            .arg(&archive)
-            .arg(&asset.browser_download_url),
-        Duration::from_secs(125),
+    update::download_verified_asset(
+        release,
+        asset,
+        digest,
+        b"\x1f\x8b",
+        &archive,
+        on_progress,
     )?;
-    if !update::valid_package(&archive, asset.size, digest, b"\x1f\x8b")
-        .map_err(|error| error.to_string())?
-    {
-        return Err("Размер или SHA-256 установщика не совпадает с GitHub Releases".into());
-    }
     run(
         Command::new("tar")
             .arg("-xzf")
@@ -174,13 +167,13 @@ pub fn prepare(release: &ReleaseInfo) -> Result<PreparedUpdate, String> {
         Duration::from_secs(45),
     )?;
     let payload = prepared.staging.join(&prepared.bundle);
-    for name in ["ag_unlocker", INSTALLER] {
+    for name in REQUIRED_PAYLOAD_FILES {
         if !fs::symlink_metadata(payload.join(name)).is_ok_and(|meta| meta.is_file()) {
             return Err(format!("В установщике отсутствует {name}"));
         }
     }
     let output = crate::utils::bounded_output(
-        Command::new(payload.join("ag_unlocker")).arg("--version"),
+        Command::new(payload.join(PAYLOAD_EXE)).arg("--version"),
         Duration::from_secs(10),
     )
     .ok_or("Не удалось запустить новую версию. Проверьте архитектуру и права на запуск.")?;

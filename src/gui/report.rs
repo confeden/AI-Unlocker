@@ -72,13 +72,13 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
         Some(r) => {
             let _ = writeln!(
                 out,
-                "Последняя ошибка 400: {} (строк за 10 мин: {})",
+                "Последняя региональная ошибка 400: {} (строк за 10 мин: {})",
                 super::status::ago_text(r.ago),
                 view.seen.map_or(0, |s| s.count)
             );
         }
         None => {
-            let _ = writeln!(out, "Ошибок 400 за 12 ч в логах нет.");
+            let _ = writeln!(out, "Региональных ошибок 400 за 12 ч в логах нет.");
         }
     }
     if let Some(o) = &view.overloaded {
@@ -90,6 +90,15 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
         let label = match o.kind {
             crate::ls_log::OverloadKind::Capacity => "Ошибка 503 (нет мощностей у Google",
             crate::ls_log::OverloadKind::Quota => "Ошибка 429 (исчерпан лимит токенов",
+            crate::ls_log::OverloadKind::MessageTooLarge { .. } => {
+                "Ошибка 400 (превышен лимит размера запроса к модели"
+            }
+            crate::ls_log::OverloadKind::Safety => {
+                "Фильтр безопасности Google (unsafe / prohibited content"
+            }
+            crate::ls_log::OverloadKind::NotFound404 => {
+                "Ошибка 404 от Google (сущность или модель не найдена на сервере Google"
+            }
         };
         let _ = writeln!(
             out,
@@ -101,7 +110,7 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
     if let Some(e) = &view.server_errors {
         let _ = writeln!(
             out,
-            "Ошибки на стороне Google (503/429/500) за 12 ч: {}, последняя {}",
+            "Ошибки на стороне Google (503/429/500/404) за 12 ч: {}, последняя {}",
             e.count,
             super::status::ago_text(e.ago)
         );
@@ -112,6 +121,14 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
             "Ошибка 401 (учётные данные не приняты): {}, строк за 10 мин: {}",
             super::status::ago_text(u.ago),
             u.count
+        );
+    }
+    if let Some(t) = &view.third_party_8047 {
+        let _ = writeln!(
+            out,
+            "Сторонний прокси/анлокер (порт 8047): {}, строк за 10 мин: {}",
+            super::status::ago_text(t.ago),
+            t.count
         );
     }
     // When, and on which host - never the link: it carries a one-time token,
@@ -222,7 +239,31 @@ fn status_part(out: &mut String, s: &Status) {
         let _ = writeln!(out, "VPN (по сокетам Antigravity): {:?}", vpn);
     }
     if let Some(eg) = s.relay_egress {
-        let _ = writeln!(out, "Сокеты службы: {:?}", eg);
+        let _ = writeln!(out, "Все соединения службы, включая проверки: {:?}", eg);
+    }
+    if let Some(distro) = &s.desktop_wsl_distro {
+        let _ = writeln!(
+            out,
+            "Antigravity 2.0 WSL-режим: {distro} (трафик идёт мимо Windows-обхода)"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let active = crate::paid::active_apps();
+        let apps_text = if active.is_empty() {
+            "нет".to_string()
+        } else {
+            active
+                .iter()
+                .map(|app| app.id())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "PAID активные приложения: {apps_text} (порт {})",
+            crate::proxy::paid_port()
+        );
     }
 }
 

@@ -78,7 +78,7 @@ struct FileState {
     /// The app this watcher closed to free a locked server; it is started again
     /// once the patch has landed (or has been given up on), so an update never
     /// leaves the user's window closed.
-    reopen: Option<PathBuf>,
+    reopen: Option<(PathBuf, Vec<String>)>,
 }
 
 /// How many times a settled-but-locked target is worth closing the app for.
@@ -105,11 +105,81 @@ pub fn run_forever() {
 }
 
 #[cfg(windows)]
-fn repair_paid_bootstrap(install: &Path) {
-    if crate::paid::is_app_active(crate::paid::PaidApp::AntigravityIde) {
-        if let Err(error) = crate::paid_windows::repair_bootstrap(install) {
-            log(&format!("Paid IDE startup settings: {error}"));
+fn has_unproxied_root_ide_process(
+    install: &Path,
+    procs: &[crate::stale_env::ProcessEnv],
+    paid_port: u16,
+) -> bool {
+    let ide_pids: std::collections::HashSet<u32> = procs
+        .iter()
+        .filter(|p| p.path.as_deref().is_some_and(|path| path.starts_with(install)))
+        .map(|p| p.pid)
+        .collect();
+    procs.iter().any(|p| {
+        p.path.as_deref().is_some_and(|path| path.starts_with(install))
+            && !ide_pids.contains(&p.parent_pid)
+            && !crate::paid_windows::env_points_to_port(
+                crate::stale_env::block_var_value(&p.block, crate::endpoint::PROXY_ENV_VAR)
+                    .as_deref(),
+                paid_port,
+            )
+    })
+}
+
+#[cfg(windows)]
+fn repair_paid_bootstrap(install: &Path, ide_restarted_at: &mut HashMap<PathBuf, Instant>) {
+    if !crate::paid::is_app_active(crate::paid::PaidApp::AntigravityIde) {
+        return;
+    }
+    match crate::paid_windows::repair_bootstrap(install) {
+        Ok(false) => {}
+        Ok(true) => {
+            log(&format!(
+                "Paid IDE startup settings restored: {}",
+                show(install)
+            ));
+            let exe = ["Antigravity IDE.exe", "Antigravity.exe"]
+                .into_iter()
+                .map(|name| install.join(name))
+                .find(|p| p.is_file());
+            let Some(exe) = exe else {
+                return;
+            };
+            if ide_restarted_at
+                .get(install)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+            {
+                return;
+            }
+            let paid_port = crate::proxy::paid_port();
+            let procs = crate::stale_env::running_processes_with_parent_and_env();
+            let unproxied_running = has_unproxied_root_ide_process(install, &procs, paid_port);
+            if unproxied_running {
+                ide_restarted_at.insert(install.to_path_buf(), Instant::now());
+                log(&format!(
+                    "Antigravity IDE перезапускается после обновления для включения PAID: {}",
+                    show(&exe)
+                ));
+                let saved_args = patch_binary::capture_launch_args(&exe);
+                patch_binary::quit_app(&exe);
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < deadline {
+                    let still = crate::stale_env::running_processes_with_env()
+                        .into_iter()
+                        .any(|(_, _, p, _)| p.as_deref().is_some_and(|p| p.starts_with(install)));
+                    if !still {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+                let _ = crate::paid_windows::repair_bootstrap(install);
+                match patch_binary::launch_app_with_args(&exe, &saved_args) {
+                    Ok(()) => log(&format!("Antigravity IDE запущен снова: {}", show(&exe))),
+                    Err(e) => log(&format!("Antigravity IDE не удалось перезапустить: {e}")),
+                }
+            }
         }
+        Err(error) => log(&format!("Paid IDE startup settings: {error}")),
     }
 }
 
@@ -154,6 +224,16 @@ fn run() {
     let mut shortcut_armed = false;
     #[cfg(windows)]
     let mut shortcut_retry_at: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut chatgpt_guard = crate::paid_windows::ChatGptLaunchGuard::default();
+    #[cfg(windows)]
+    let mut chatgpt_guard_at: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut ide_restarted_at: HashMap<PathBuf, Instant> = HashMap::new();
+    #[cfg(windows)]
+    let mut gemini_waiting_unlock: HashMap<PathBuf, (u64, SystemTime)> = HashMap::new();
+    #[cfg(windows)]
+    let mut gemini_verified_asars: HashMap<PathBuf, (u64, SystemTime)> = HashMap::new();
 
     loop {
         // An update being installed is the one moment a poll every two seconds
@@ -170,6 +250,11 @@ fn run() {
             &mut shortcut_armed,
             &mut shortcut_retry_at,
         );
+        #[cfg(windows)]
+        if chatgpt_guard_at.is_none_or(|t| t.elapsed() >= POLL) {
+            chatgpt_guard_at = Some(Instant::now());
+            crate::paid_windows::enforce_chatgpt_launch_guard(&mut chatgpt_guard, &log);
+        }
         if updater_active {
             fast_until = Some(Instant::now() + FAST_FOR);
         }
@@ -181,14 +266,24 @@ fn run() {
                 installs = discover();
                 updaters = updater_dirs();
             }
-            if !updater_active && auto_patch_wanted {
+            if !updater_active {
                 for inst in &installs {
-                    for target in targets(inst) {
-                        inspect(&target, states.entry(target.clone()).or_default());
+                    if auto_patch_wanted {
+                        for target in targets(inst) {
+                            inspect(&target, states.entry(target.clone()).or_default());
+                        }
                     }
                     #[cfg(windows)]
-                    repair_paid_bootstrap(inst);
+                    repair_paid_bootstrap(inst, &mut ide_restarted_at);
                 }
+                #[cfg(windows)]
+                crate::paid_windows::repair_gemini_desktop(
+                    &mut gemini_waiting_unlock,
+                    &mut gemini_verified_asars,
+                    &log,
+                );
+                #[cfg(windows)]
+                crate::paid_windows::repair_codex_vscode(&log);
             }
             thread::sleep(FAST_POLL);
             continue;
@@ -224,19 +319,37 @@ fn run() {
         // update and put the patch straight back (G38). Not `client_patch`
         // either - that is false on every machine that has not patched *yet*,
         // which is the fresh install this is also for (D27).
-        if auto_patch_wanted {
+        if auto_patch_wanted || crate::paid::is_app_active(crate::paid::PaidApp::AntigravityIde) {
             for inst in &installs {
-                for target in targets(inst) {
-                    inspect(&target, states.entry(target.clone()).or_default());
+                if auto_patch_wanted {
+                    for target in targets(inst) {
+                        inspect(&target, states.entry(target.clone()).or_default());
+                    }
                 }
                 #[cfg(windows)]
-                if unlock_subticks == 0 {
-                    repair_paid_bootstrap(inst);
+                if unlock_subticks == 0 && !updater_active {
+                    repair_paid_bootstrap(inst, &mut ide_restarted_at);
                 }
             }
         }
+        #[cfg(windows)]
+        if !updater_active && (unlock_subticks == 0 || !gemini_waiting_unlock.is_empty()) {
+            crate::paid_windows::repair_gemini_desktop(
+                &mut gemini_waiting_unlock,
+                &mut gemini_verified_asars,
+                &log,
+            );
+            if unlock_subticks == 0 {
+                crate::paid_windows::repair_codex_vscode(&log);
+            }
+        }
 
-        if states.values().any(|s| s.desktop_waiting_unlock.is_some()) {
+        #[cfg(windows)]
+        let waiting_gemini = !gemini_waiting_unlock.is_empty();
+        #[cfg(not(windows))]
+        let waiting_gemini = false;
+
+        if states.values().any(|s| s.desktop_waiting_unlock.is_some()) || waiting_gemini {
             unlock_subticks = (unlock_subticks + 1) % 4;
             thread::sleep(DESKTOP_UNLOCK_POLL);
         } else {
@@ -351,8 +464,8 @@ impl ListenerGuard {
 
 /// Starts the app this watcher closed, if it closed one.
 fn reopen_app(st: &mut FileState) {
-    if let Some(app) = st.reopen.take() {
-        match patch_binary::launch_app(&app) {
+    if let Some((app, args)) = st.reopen.take() {
+        match patch_binary::launch_app_with_args(&app, &args) {
             Ok(()) => log(&format!("Antigravity запущен снова: {}", show(&app))),
             Err(e) => log(&format!(
                 "Antigravity не удалось запустить: {} - {}",
@@ -516,8 +629,11 @@ fn inspect(target: &Path, st: &mut FileState) {
             // times, after which the app gives up on it and stays open with no
             // server (G92). With the app closed nothing races the next poll.
             if let Some(app) = patch_binary::owner_app(target) {
+                let saved_args = patch_binary::capture_launch_args(&app);
                 patch_binary::quit_app(&app);
-                st.reopen = Some(app);
+                if !saved_args.is_empty() || st.reopen.is_none() {
+                    st.reopen = Some((app, saved_args));
+                }
             }
             patch_binary::kill_holder(target);
         }
@@ -553,8 +669,7 @@ fn is_windows_desktop_image(target: &Path) -> bool {
 /// touched; only the IDE's `out/main.js` is.
 fn targets(inst: &Path) -> Vec<PathBuf> {
     let mut list = patch_binary::binary_targets(inst);
-    let ide_js = inst
-        .join("resources")
+    let ide_js = crate::resources_dir(inst)
         .join("app")
         .join("out")
         .join("main.js");
@@ -693,17 +808,19 @@ mod tests {
     /// on the second poll, never the first.
     #[test]
     fn a_reverted_binary_in_an_install_is_repatched_after_settling() {
-        let inst = std::env::temp_dir().join("ag_watchdog_wiring");
+        let inst = std::env::temp_dir().join(format!("ag_watchdog_wiring_{}", std::process::id()));
         fs::create_dir_all(&inst).expect("temp inst");
-        let agy = inst.join("agy.exe");
+        let agy = inst.join(if cfg!(windows) { "agy.exe" } else { "agy" });
         // Stand-in for a Language Server an update reverted to the gated name.
         fs::write(&agy, b"header..ineligible..tail").unwrap();
 
-        // `binary_targets` finds it.
+        // Unix discovery resolves symlinks, including macOS /var -> /private/var.
+        #[cfg(unix)]
+        let agy = agy.canonicalize().unwrap();
         let found = targets(&inst);
         assert!(
             found.contains(&agy),
-            "agy.exe must be a target: {:?}",
+            "agy must be a target: {:?}",
             found
         );
 
@@ -730,6 +847,27 @@ mod tests {
         assert_eq!(st.handled, before);
 
         fs::remove_dir_all(&inst).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ide_watcher_and_restore_use_the_bundle_resources_spelling() {
+        let root = std::env::temp_dir().join(format!("ag-ide-{}", crate::paid::next_conn_id()));
+        let inst = root.join("Antigravity IDE.app/Contents");
+        let app = inst.join("Resources/app");
+        let main = app.join("out/main.js");
+        let ext = app.join("extensions/antigravity/dist/extension.js");
+        fs::create_dir_all(main.parent().unwrap()).unwrap();
+        fs::create_dir_all(ext.parent().unwrap()).unwrap();
+        fs::write(&main, "// fixture").unwrap();
+        fs::write(&ext, "/*[AG_EXT_PATCHED]*/").unwrap();
+        // Check the spelling even on case-insensitive APFS.
+        assert!(targets(&inst).contains(&main));
+        assert!(patch_ide::patch_extension_js(&inst).unwrap());
+        let restored = patch_ide::unpatch_ide_js(&inst);
+        assert_eq!(restored.len(), 2);
+        assert!(restored.iter().all(|(_, result)| result.is_ok()));
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A binary whose signature is gone is left exactly as the update left it,
@@ -794,5 +932,61 @@ mod tests {
         assert!(st.handled.is_some());
 
         fs::remove_dir_all(&inst).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn has_unproxied_root_ide_process_ignores_sandboxed_children() {
+        let make_block = |entries: &[&str]| -> Vec<u16> {
+            let mut out = Vec::new();
+            for e in entries {
+                out.extend(e.encode_utf16());
+                out.push(0);
+            }
+            out.push(0);
+            out
+        };
+        let install = PathBuf::from(r"C:\Users\U\AppData\Local\Programs\Antigravity IDE");
+        let ide_exe = install.join("Antigravity IDE.exe");
+
+        let proxied_with_sandboxed_child = vec![
+            crate::stale_env::ProcessEnv {
+                pid: 8368,
+                parent_pid: 14808,
+                image: "Antigravity IDE.exe".into(),
+                path: Some(ide_exe.clone()),
+                block: make_block(&["AG_LS_PROXY=http://127.0.0.1:53130"]),
+            },
+            crate::stale_env::ProcessEnv {
+                pid: 1152,
+                parent_pid: 8368,
+                image: "Antigravity IDE.exe".into(),
+                path: Some(ide_exe.clone()),
+                block: make_block(&["PATH=C:\\Windows"]),
+            },
+        ];
+        assert!(!has_unproxied_root_ide_process(
+            &install,
+            &proxied_with_sandboxed_child,
+            53130
+        ));
+
+        let unproxied_root = vec![
+            crate::stale_env::ProcessEnv {
+                pid: 8368,
+                parent_pid: 14808,
+                image: "Antigravity IDE.exe".into(),
+                path: Some(ide_exe.clone()),
+                block: make_block(&["PATH=C:\\Windows"]),
+            },
+            crate::stale_env::ProcessEnv {
+                pid: 1152,
+                parent_pid: 8368,
+                image: "Antigravity IDE.exe".into(),
+                path: Some(ide_exe),
+                block: make_block(&["PATH=C:\\Windows"]),
+            },
+        ];
+        assert!(has_unproxied_root_ide_process(&install, &unproxied_root, 53130));
     }
 }

@@ -4,11 +4,10 @@
 //! its region is known to be correct.
 
 use std::cell::Cell;
-use std::fmt;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::group_key::GroupKey;
 use crate::settings;
-use crate::upstream::{self, Route, Upstream};
+use crate::upstream::{self, Route};
 
 /// One server of the pool. The key names the first (the bootstrap); the rest
 /// are learned from the servers' own signed status answers, so a server added
@@ -32,15 +31,23 @@ struct Server {
     ok: bool,
     /// The last tunnel or probe through it worked. Kept apart from `ok`: a
     /// server can answer its status and still fail to reach Google, and a status
-    /// answer must not hide that. Only a working probe sets it back.
+    /// answer must not hide that. A failure sets a short cooldown so one blip
+    /// does not knock the server out for the full 10-minute probe cycle.
     tunnel_ok: bool,
-    /// CPU load in percent from its last status answer; None = never answered.
+    tunnel_bad_until: Option<Instant>,
+    /// Composite load from the last signed status. None means unknown.
     cpu: Option<i64>,
+    /// This ingress temporarily could not confirm a lease with its quota owner.
+    capacity_until: Option<Instant>,
     /// Region-400 came back through it: its exit is not in a permitted country.
     /// Kept apart from `tunnel_ok` too — the tunnel to it opens fine and a
     /// passing probe (which never reaches a gate host) must not clear this.
     benched_until: Option<Instant>,
 }
+
+/// How long a server that failed a tunnel open sits out before it may be tried
+/// again without waiting for the 10-minute health probe cycle.
+const TUNNEL_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
 
 impl Server {
     fn new(host: String, port: u16) -> Self {
@@ -50,9 +57,14 @@ impl Server {
             addrs: None,
             ok: true,
             tunnel_ok: true,
+            tunnel_bad_until: None,
             cpu: None,
+            capacity_until: None,
             benched_until: None,
         }
+    }
+    fn tunnel_ready(&self, now: Instant) -> bool {
+        self.tunnel_ok || self.tunnel_bad_until.is_some_and(|until| now >= until)
     }
     fn benched(&self) -> bool {
         self.benched_until.is_some_and(|t| Instant::now() < t)
@@ -62,6 +74,7 @@ impl Server {
     }
 }
 
+#[derive(Default)]
 struct GroupState {
     key_string: String,
     parsed: Option<GroupKey>,
@@ -69,23 +82,53 @@ struct GroupState {
     /// The server new tunnels go to. Changes only while no tunnel is open, or
     /// when it stops answering — a switch never cuts a model answer midway.
     current: Option<usize>,
+    /// Sticky EU direct-egress server for Gemini/Studio sessions so all
+    /// requests share one exit IP without hardcoding a single host.
+    gemini_server: Option<usize>,
+    /// When the pool status was last polled (for cold-start discovery throttling).
+    last_pool_poll: Option<Instant>,
     /// Servers that answered this key with a refusal (a plain 404, the way they
     /// answer anyone who is not a patcher) since one last accepted it. Network
     /// trouble never counts: only an answer does.
     refusals: u32,
+    // A verified, nonce-bound retirement is final for this exact key.
+    retired: bool,
+    retry_at: Option<Instant>,
+    retries: u8,
+}
+
+fn pool_poll_gate() -> &'static (Mutex<bool>, Condvar) {
+    static GATE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+    GATE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+struct PoolPollGuard;
+
+impl Drop for PoolPollGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = pool_poll_gate();
+        if let Ok(mut in_flight) = lock.lock() {
+            *in_flight = false;
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Returns true for EU direct-egress FREE nodes (`ag-proxy4+`, e.g. AG4–AG9,
+/// AG11–AG12) that carry Gemini/Studio traffic natively instead of RU
+/// proxy-only nodes (AG0–AG3).
+fn is_direct_egress_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower
+        .strip_prefix("ag-proxy")
+        .and_then(|s| s.strip_suffix(".nova-app.eu"))
+        .and_then(|num| num.parse::<u32>().ok())
+        .is_some_and(|n| n >= 4)
 }
 
 fn group_state() -> &'static Mutex<GroupState> {
     static STATE: OnceLock<Mutex<GroupState>> = OnceLock::new();
-    STATE.get_or_init(|| {
-        Mutex::new(GroupState {
-            key_string: String::new(),
-            parsed: None,
-            servers: Vec::new(),
-            current: None,
-            refusals: 0,
-        })
-    })
+    STATE.get_or_init(Default::default)
 }
 
 /// Refusals in a row, with no acceptance between, after which the key counts as
@@ -97,20 +140,117 @@ const REJECT_AFTER: u32 = 2;
 /// replaced by a newer one (one PC per user), or this PC's code changed.
 pub const KEY_DEAD_NOTE: &str = "код перестал работать — получите новый в группе и вставьте его";
 
-/// A server answered this key with a refusal.
-fn note_refused(key: &GroupKey) {
-    let mut state = group_state().lock().unwrap();
-    if state.parsed.as_ref().map(key_id) == Some(key_id(key)) {
-        state.refusals = state.refusals.saturating_add(1);
+impl GroupState {
+    /// A server answered this key with a refusal.
+    fn note_refused(&mut self, key: &GroupKey) {
+        if self.parsed.as_ref() == Some(key) {
+            self.refusals = self.refusals.saturating_add(1);
+        }
+    }
+
+    /// A server accepted this key (a signed status answer, or a CONNECT that
+    /// opened): whatever refusals came before were not about the key.
+    fn note_accepted(&mut self, key: &GroupKey) {
+        if self.parsed.as_ref() == Some(key) && !self.retired {
+            self.refusals = 0;
+        }
+    }
+
+    // Classification and live streams still depend on this key during a
+    // temporary rate limit. Only new handshakes consult the retry deadline.
+    fn active_key(&self) -> Option<GroupKey> {
+        self.parsed.clone().filter(|_| !self.retired)
+    }
+
+    fn paused(&self, key: &GroupKey, now: Instant) -> bool {
+        self.parsed.as_ref() == Some(key)
+            && (self.retired || self.retry_at.is_some_and(|t| t > now))
+    }
+
+    fn backoff(&mut self, key: &GroupKey, now: Instant, base_ms: u64, jitter: f64) {
+        if self.parsed.as_ref() != Some(key) || self.paused(key, now) {
+            return;
+        }
+        let delay = (base_ms << self.retries.min(5)).min(24_000);
+        self.retries = self.retries.saturating_add(1);
+        let jitter_ms = (delay as f64 * 0.25 * jitter.clamp(0.0, 1.0)) as u64;
+        self.retry_at = Some(now + Duration::from_millis(delay + jitter_ms));
+    }
+
+    fn note_limit(&mut self, key: &GroupKey, server: &str, reason: &str, now: Instant, jitter: f64) {
+        if self.parsed.as_ref() != Some(key) || self.paused(key, now) {
+            return;
+        }
+        // All limits pause retries across the pool. Only an authenticated
+        // capacity failure can move the next attempt to a different ingress.
+        if reason == "capacity" {
+            if let Some(s) = self.servers.iter_mut().find(|s| s.name() == server) {
+                s.capacity_until = Some(now + Duration::from_secs(15));
+            }
+        }
+        let delay = if reason == "networks" { 5_000 } else { 1_500 };
+        self.backoff(key, now, delay, jitter);
+    }
+
+    fn note_open(&mut self, key: &GroupKey) {
+        self.note_accepted(key);
+        if self.parsed.as_ref() == Some(key) && !self.paused(key, Instant::now()) {
+            self.retry_at = None;
+            self.retries = 0;
+        }
+    }
+
+    fn retire(&mut self, key: &GroupKey) -> bool {
+        if self.parsed.as_ref() != Some(key) || self.retired {
+            return false;
+        }
+        self.retired = true;
+        self.refusals = REJECT_AFTER;
+        true
     }
 }
 
-/// A server accepted this key (a signed status answer, or a CONNECT that
-/// opened): whatever refusals came before were not about the key.
-fn note_accepted(key: &GroupKey) {
-    let mut state = group_state().lock().unwrap();
-    if state.parsed.as_ref().map(key_id) == Some(key_id(key)) {
-        state.refusals = 0;
+fn paused(key: &GroupKey) -> bool {
+    group_state().lock().unwrap().paused(key, Instant::now())
+}
+
+fn signed_refusal<'a>(head: &'a str, key: &GroupKey, nonce: &str) -> Option<&'a str> {
+    let status = head.lines().next()?;
+    let code = status.strip_prefix("HTTP/")?.split_ascii_whitespace().nth(1)?;
+    let value = |name: &str| {
+        let mut matches = head.lines().skip(1).filter_map(|line| line.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim());
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    };
+    let reason = value("X-AGU2-Reason")?;
+    if !matches!((code, reason), ("409", "superseded")
+        | ("429", "networks" | "connections" | "frequency" | "capacity")) {
+        return None;
+    }
+    let proof = value("X-AGU2-Proof")?;
+    let msg = format!("AGU2-REFUSAL\n{}\n{}", nonce, reason);
+    let want = hex::encode(hmac_sha256(&key.user_key, msg.as_bytes()));
+    crate::group_key::ct_eq(want.as_bytes(), proof.as_bytes()).then_some(reason)
+}
+
+fn note_refusal(head: &str, key: &GroupKey, server: &str, nonce: &str, legacy_core: bool) {
+    match signed_refusal(head, key, nonce) {
+        Some("superseded") => {
+            let first = group_state().lock().unwrap().retire(key);
+            if first {
+                crate::dns_forwarder::log_proxy(KEY_DEAD_NOTE);
+            }
+        }
+        Some(reason) => {
+            group_state().lock().unwrap().note_limit(key, server, reason, Instant::now(), unit_random());
+        }
+        None if legacy_core && head.lines().next().and_then(|l| l.split_ascii_whitespace().nth(1)) == Some("404") => {
+            // A legacy 404 remains a UI hint. Only a verified 409 stops the key.
+            group_state().lock().unwrap().note_refused(key);
+        }
+        None => {}
     }
 }
 
@@ -148,7 +288,7 @@ const SWITCH_MARGIN: i64 = 20;
 const UNKNOWN_CPU: i64 = 50;
 const MAX_SERVERS: usize = 16;
 /// Servers asked per poll before giving up until the next one.
-const STATUS_TRIES: usize = 3;
+const STATUS_TRIES: usize = 6;
 
 #[derive(Clone, Copy)]
 struct Cand {
@@ -314,17 +454,32 @@ fn ensure_pool(key: &GroupKey) {
 
 /// The server new tunnels go to: its number (for logs) and its `host:port`
 /// (its identity — indices shift when the key and so the pool changes).
-fn pick_server(key: &GroupKey) -> (usize, String) {
+fn pick_server(key: &GroupKey, skip: &[String]) -> Option<(usize, String)> {
     ensure_pool(key);
-    let mut state = group_state().lock().unwrap();
+    pick_server_from(group_state(), key, skip)
+}
+
+fn pick_server_from(
+    pool: &Mutex<GroupState>,
+    key: &GroupKey,
+    skip: &[String],
+) -> Option<(usize, String)> {
+    let mut state = pool.lock().unwrap();
     if state.servers.is_empty() {
-        return (0, format!("{}:{}", key.host, key.port));
+        let bootstrap = format!("{}:{}", key.host, key.port);
+        return (!skip.iter().any(|s| s == &bootstrap)).then_some((0, bootstrap));
     }
+    let eligible = |server: &Server| !skip.iter().any(|s| s == &server.name());
+    let now = Instant::now();
+    let usable = |s: &Server| eligible(s) && s.ok && s.tunnel_ready(now) && !s.benched();
+    let ready = |s: &Server| !s.capacity_until.is_some_and(|t| t > now);
+    // Keep an isolated member usable after backoff if it is the only choice.
+    let alternative = state.servers.iter().any(|s| usable(s) && ready(s));
     let cands: Vec<Cand> = state
         .servers
         .iter()
         .map(|s| Cand {
-            ok: s.ok && s.tunnel_ok && !s.benched(),
+            ok: usable(s) && (!alternative || ready(s)),
             cpu: s.cpu,
         })
         .collect();
@@ -334,7 +489,8 @@ fn pick_server(key: &GroupKey) -> (usize, String) {
         ACTIVE.load(Ordering::SeqCst),
         unit_random(),
     )
-    .unwrap_or(0);
+    .filter(|&i| eligible(&state.servers[i]))
+    .or_else(|| state.servers.iter().position(eligible))?;
     let name = state.servers[pick].name();
     if state.current != Some(pick) {
         let cpu = state.servers[pick]
@@ -350,7 +506,174 @@ fn pick_server(key: &GroupKey) -> (usize, String) {
             cpu
         ));
     }
-    (pick, name)
+    Some((pick, name))
+}
+
+fn pick_gemini_server(key: &GroupKey, skip: &[String]) -> Option<(usize, String)> {
+    ensure_pool(key);
+    pick_gemini_server_from(group_state(), key, skip)
+}
+
+fn pick_gemini_server_from(
+    pool: &Mutex<GroupState>,
+    key: &GroupKey,
+    skip: &[String],
+) -> Option<(usize, String)> {
+    let mut state = pool.lock().unwrap();
+    if state.servers.is_empty() {
+        return None;
+    }
+    let now = Instant::now();
+    let eligible = |s: &Server| {
+        !skip.iter().any(|x| x == &s.name()) && s.ok && s.tunnel_ready(now) && !s.benched()
+    };
+    let has_eu_nodes = state.servers.iter().any(|s| is_direct_egress_host(&s.host));
+    let candidates: Vec<usize> = if has_eu_nodes {
+        state
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| is_direct_egress_host(&s.host) && eligible(s))
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        let bootstrap = (key.host.to_ascii_lowercase(), key.port);
+        let non_bootstrap: Vec<usize> = state
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| (s.host.clone(), s.port) != bootstrap && eligible(s))
+            .map(|(i, _)| i)
+            .collect();
+        if !non_bootstrap.is_empty() {
+            non_bootstrap
+        } else {
+            state
+                .servers
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| eligible(s))
+                .map(|(i, _)| i)
+                .collect()
+        }
+    };
+    if candidates.is_empty() {
+        return None;
+    }
+    let pick = if let Some(sticky) = state.gemini_server.filter(|g| candidates.contains(g)) {
+        sticky
+    } else {
+        let cands: Vec<Cand> = candidates
+            .iter()
+            .map(|&i| Cand {
+                ok: true,
+                cpu: state.servers[i].cpu,
+            })
+            .collect();
+        let pos = choose(&cands, None, 0, unit_random())?;
+        candidates[pos]
+    };
+    state.gemini_server = Some(pick);
+    Some((pick, state.servers[pick].name()))
+}
+
+fn ensure_pool_discovered(key: &GroupKey) {
+    if cfg!(test) {
+        return;
+    }
+    let (lock, cvar) = pool_poll_gate();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let run_poll = {
+        let mut in_flight = match lock.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if *in_flight {
+            while *in_flight {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return;
+                };
+                in_flight = match cvar.wait_timeout(in_flight, rem) {
+                    Ok((g, _)) => g,
+                    Err(_) => return,
+                };
+            }
+            false
+        } else {
+            let fresh = group_state()
+                .lock()
+                .ok()
+                .and_then(|s| s.last_pool_poll)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+            if fresh {
+                false
+            } else {
+                *in_flight = true;
+                true
+            }
+        }
+    };
+    if run_poll {
+        let _guard = PoolPollGuard;
+        poll_pool(key);
+    }
+}
+
+fn ensure_pool_discovered_async(key: &GroupKey) {
+    if cfg!(test) {
+        return;
+    }
+    let due = group_state()
+        .lock()
+        .ok()
+        .is_some_and(|s| {
+            s.servers.len() <= 1
+                && s.last_pool_poll
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        });
+    if !due {
+        return;
+    }
+    let (lock, _) = pool_poll_gate();
+    if let Ok(mut in_flight) = lock.lock() {
+        if *in_flight {
+            return;
+        }
+        *in_flight = true;
+    } else {
+        return;
+    }
+    let key = key.clone();
+    if thread::Builder::new()
+        .name("group-discover".into())
+        .spawn(move || {
+            let _guard = PoolPollGuard;
+            poll_pool(&key);
+        })
+        .is_err()
+    {
+        drop(PoolPollGuard);
+    }
+}
+
+/// True when FREE is enabled with a live key, the pool only has the bootstrap
+/// node, and no poll ran recently.
+pub fn needs_initial_poll() -> bool {
+    if !settings::group_proxy_enabled() {
+        return false;
+    }
+    if get_active_key().is_none_or(|k| paused(&k)) {
+        return false;
+    }
+    group_state().lock().ok().is_some_and(|s| {
+        s.servers.len() <= 1
+            && s.last_pool_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+    })
+}
+
+pub fn is_benched() -> bool {
+    group_route().health.is_benched()
 }
 
 /// How long a server whose exit drew region-400 sits out of the walk.
@@ -371,23 +694,37 @@ pub fn bench_current_server() -> bool {
         srv.benched_until = Some(until);
     }
     state.current = None;
+    if state
+        .gemini_server
+        .and_then(|g| state.servers.get(g))
+        .is_some_and(|s| s.host == host)
+    {
+        state.gemini_server = None;
+    }
     drop(state);
     crate::dns_forwarder::log_proxy(&format!(
         "Прокси из группы: сервер #{} отдал region-400 — отложен на 5 мин, следующее соединение пойдёт на другой",
         cur + 1
     ));
+    let now = Instant::now();
     group_state()
         .lock()
         .unwrap()
         .servers
         .iter()
-        .any(|s| s.ok && s.tunnel_ok && !s.benched())
+        .any(|s| s.ok && s.tunnel_ready(now) && !s.benched())
 }
 
 fn set_tunnel_ok(name: &str, ok: bool) {
     let mut state = group_state().lock().unwrap();
     if let Some(s) = state.servers.iter_mut().find(|s| s.name() == name) {
-        s.tunnel_ok = ok;
+        if ok {
+            s.tunnel_ok = true;
+            s.tunnel_bad_until = None;
+        } else {
+            s.tunnel_ok = false;
+            s.tunnel_bad_until = Some(Instant::now() + TUNNEL_FAIL_COOLDOWN);
+        }
     }
 }
 
@@ -418,7 +755,7 @@ pub fn get_active_key() -> Option<GroupKey> {
     {
         let state = group_state().lock().unwrap();
         if state.key_string == settings_key {
-            return state.parsed.clone();
+            return state.active_key();
         }
     }
     // A new key: parse it and read its saved pool outside the lock.
@@ -430,9 +767,14 @@ pub fn get_active_key() -> Option<GroupKey> {
         state.parsed = parsed;
         state.servers = servers;
         state.current = None;
+        state.gemini_server = None;
+        state.last_pool_poll = None;
         state.refusals = 0;
+        state.retry_at = None;
+        state.retries = 0;
+        state.retired = false;
     }
-    state.parsed.clone()
+    state.active_key()
 }
 
 fn group_route() -> &'static Route {
@@ -446,7 +788,7 @@ fn group_route() -> &'static Route {
 }
 
 pub fn available() -> bool {
-    get_active_key().is_some() && group_route().usable()
+    get_active_key().is_some_and(|key| !paused(&key)) && group_route().usable()
 }
 
 fn agu2_config() -> std::sync::Arc<rustls::ClientConfig> {
@@ -557,21 +899,44 @@ fn open_tls(
     let dns_ms = t_dns.elapsed().as_millis() as u64;
     let t_tcp = Instant::now();
     let deadline = Instant::now() + budget;
+    let pin = crate::net::pin_interface();
 
-    let mut sock = None;
-    for addr in addrs {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
+    let connect_pass = |if_index: u32| -> Option<TcpStream> {
+        let len = addrs.len();
+        for (i, addr) in addrs.iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let left = (len - i) as u32;
+            let slice = (remaining / left)
+                .max(Duration::from_millis(800))
+                .min(remaining);
+            if let Ok(s) = crate::net::connect(*addr, slice, if_index) {
+                return Some(s);
+            }
         }
-        if let Ok(s) = TcpStream::connect_timeout(&addr, remaining) {
-            sock = Some(s);
-            break;
+        None
+    };
+
+    let sock = connect_pass(pin).or_else(|| (pin != 0).then(|| connect_pass(0)).flatten());
+    let Some(sock) = sock else {
+        if let Some(s) = group_state()
+            .lock()
+            .unwrap()
+            .servers
+            .iter_mut()
+            .find(|s| s.name() == server)
+        {
+            s.addrs = None;
         }
-    }
-    let sock = sock.ok_or_else(|| "не удалось подключиться".to_string())?;
-    sock.set_read_timeout(Some(budget)).ok();
-    sock.set_write_timeout(Some(budget)).ok();
+        return Err("не удалось подключиться".to_string());
+    };
+    let io_left = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(500));
+    sock.set_read_timeout(Some(io_left)).map_err(|e| e.to_string())?;
+    sock.set_write_timeout(Some(io_left)).map_err(|e| e.to_string())?;
     STAGES.with(|c| c.set([dns_ms, t_tcp.elapsed().as_millis() as u64, 0]));
     let name = ServerName::try_from(host).map_err(|_| "недопустимое имя сервера".to_string())?;
     let tls = ClientConnection::new(agu2_config(), name).map_err(|e| e.to_string())?;
@@ -587,12 +952,45 @@ fn fresh_nonce() -> Result<String, String> {
     Ok(hex::encode(nonce))
 }
 
+fn connect_reply(
+    budget: Duration,
+    mut read: impl FnMut(Duration, &mut [u8]) -> io::Result<usize>,
+) -> Result<(Vec<u8>, usize), String> {
+    let deadline = Instant::now() + budget;
+    let mut acc = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("нет ответа вовремя".into());
+        }
+        // A blocking socket timeout may surface as WouldBlock on Unix.
+        // Repeating that read indefinitely leaves a stalled handshake alive.
+        let n = read(left, &mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("сервер группы отказал: соединение закрыто".into());
+        }
+        acc.extend_from_slice(&buf[..n]);
+        if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos + 4 <= 4096 {
+                return Ok((acc, pos + 4));
+            }
+        }
+        if acc.len() >= 4096 {
+            return Err("сервер группы отказал: ответ слишком велик".into());
+        }
+    }
+}
+
 fn open_agu2(
     key: &GroupKey,
     server: &str,
     force_refresh: bool,
     target_host: &str,
 ) -> Result<(ClientConnection, TcpStream, Vec<u8>), String> {
+    if paused(key) {
+        return Err("новые подключения временно приостановлены".into());
+    }
     let budget = upstream::LIVE_OPEN_BUDGET;
     let (mut tls, mut sock) = open_tls(server, force_refresh, budget)?;
 
@@ -607,7 +1005,7 @@ fn open_agu2(
         crate::group_key::auth_header(key, crate::hwid::pc_code(), ts, &nonce_hex, target_host);
 
     let req = format!(
-        "CONNECT {}:443 HTTP/1.1\r\nHost: {}:443\r\nProxy-Authorization: {}\r\n\r\n",
+        "CONNECT {}:443 HTTP/1.1\r\nHost: {}:443\r\nX-AGU2-Limits: 1\r\nProxy-Authorization: {}\r\n\r\n",
         target_host, target_host, auth_header
     );
 
@@ -617,24 +1015,10 @@ fn open_agu2(
         .write_all(req.as_bytes())
         .map_err(|e| e.to_string())?;
 
-    let mut acc = Vec::new();
-    let mut buf = [0u8; 1024];
-    let hdr_end = loop {
-        match stream.read(&mut buf) {
-            Ok(0) => return Err("сервер группы отказал: соединение закрыто".to_string()),
-            Ok(n) => {
-                acc.extend_from_slice(&buf[..n]);
-                if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-                if acc.len() > 4096 {
-                    return Err("сервер группы отказал: ответ слишком велик".to_string());
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e.to_string()),
-        }
-    };
+    let (acc, hdr_end) = connect_reply(budget, |left, buf| {
+        sock.set_read_timeout(Some(left))?;
+        rustls::Stream::new(&mut tls, &mut sock).read(buf)
+    })?;
 
     let status = acc
         .split(|&b| b == b'\r' || b == b'\n')
@@ -642,23 +1026,22 @@ fn open_agu2(
         .map(|l| String::from_utf8_lossy(l).into_owned())
         .unwrap_or_default();
 
-    if !status.contains(" 200") {
-        // An HTTP answer that is not 200 is the server's refusal of the key;
-        // a closed connection above is not, and does not count.
-        if status.starts_with("HTTP/") {
-            note_refused(key);
-        }
+    if status.split_ascii_whitespace().nth(1) != Some("200") || !status.starts_with("HTTP/") {
+        note_refusal(&String::from_utf8_lossy(&acc[..hdr_end]), key, server, &nonce_hex,
+            status.starts_with("HTTP/") && crate::proxy::is_gate_host(target_host));
         return Err(format!("сервер группы отказал: {}", status));
     }
-    note_accepted(key);
+    group_state().lock().unwrap().note_open(key);
+    set_tunnel_ok(server, true);
+    crate::net::note_reached();
 
     STAGES.with(|c| {
         let mut v = c.get();
         v[2] = t_connect.elapsed().as_millis() as u64;
         c.set(v);
     });
-    sock.set_read_timeout(None).ok();
-    sock.set_write_timeout(None).ok();
+    sock.set_read_timeout(None).map_err(|e| e.to_string())?;
+    sock.set_write_timeout(None).map_err(|e| e.to_string())?;
 
     Ok((tls, sock, acc[hdr_end..].to_vec()))
 }
@@ -666,11 +1049,11 @@ fn open_agu2(
 const IDLE_PAYLOAD_LIMIT: Duration = Duration::from_secs(60);
 const AWAITING_LIMIT: Duration = Duration::from_secs(10 * 60);
 
-fn idle_expired(idle: Duration, awaiting: bool) -> bool {
+fn idle_expired(idle: Duration, awaiting: bool, idle_limit: Duration) -> bool {
     idle > if awaiting {
-        AWAITING_LIMIT
+        AWAITING_LIMIT.max(idle_limit)
     } else {
-        IDLE_PAYLOAD_LIMIT
+        idle_limit
     }
 }
 
@@ -724,13 +1107,59 @@ pub(crate) fn tls_pump(
     let _ = tls_pump_report(client, conn, upstream_sock, leftover, keep_open);
 }
 
+pub(crate) trait TunnelClient: Read + Write {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()>;
+}
+
+impl TunnelClient for TcpStream {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        TcpStream::set_nonblocking(self, nonblocking)
+    }
+
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        TcpStream::shutdown(self, how)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl TunnelClient for std::os::unix::net::UnixStream {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        std::os::unix::net::UnixStream::set_nonblocking(self, nonblocking)
+    }
+
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        std::os::unix::net::UnixStream::shutdown(self, how)
+    }
+}
+
 pub(crate) fn tls_pump_report(
-    mut client: TcpStream,
+    client: impl TunnelClient,
+    conn: ClientConnection,
+    upstream_sock: TcpStream,
+    leftover: Vec<u8>,
+    keep_open: impl FnMut() -> bool,
+) -> PumpOutcome {
+    tls_pump_report_with_idle(
+        client,
+        conn,
+        upstream_sock,
+        leftover,
+        IDLE_PAYLOAD_LIMIT,
+        keep_open,
+    )
+}
+
+pub(crate) fn tls_pump_report_with_idle(
+    mut client: impl TunnelClient,
     mut conn: ClientConnection,
     mut upstream_sock: TcpStream,
     leftover: Vec<u8>,
+    idle_limit: Duration,
     mut keep_open: impl FnMut() -> bool,
 ) -> PumpOutcome {
+    #[cfg(windows)]
+    let _forwarded = crate::relay_traffic::track(&upstream_sock);
     client.set_nonblocking(true).ok();
     upstream_sock.set_nonblocking(true).ok();
     conn.set_buffer_limit(Some(256 * 1024));
@@ -775,7 +1204,9 @@ pub(crate) fn tls_pump_report(
                         io_err.get_or_insert_with(|| "tls_unexpected_eof".to_string());
                     }
                     upstream_eof = true;
-                    why = PumpEnd::Upstream;
+                    if !client_eof {
+                        why = PumpEnd::Upstream;
+                    }
                 }
                 Ok(_) => match conn.process_new_packets() {
                     Ok(_) => moved = true,
@@ -790,9 +1221,11 @@ pub(crate) fn tls_pump_report(
                 Err(e) if crate::proxy::would_block(&e) => {}
                 Err(e) => {
                     let _ = drain_tls_reader(&mut conn, &mut pending, &mut closed);
+                    if !client_eof {
+                        why = PumpEnd::Upstream;
+                    }
                     client_eof = true;
                     upstream_eof = true;
-                    why = PumpEnd::Upstream;
                     io_err.get_or_insert_with(|| format!("upstream_read:{}", e.kind() as u32));
                 }
             }
@@ -808,7 +1241,9 @@ pub(crate) fn tls_pump_report(
             }
             if closed && !upstream_eof {
                 upstream_eof = true;
-                why = PumpEnd::Upstream;
+                if !client_eof {
+                    why = PumpEnd::Upstream;
+                }
             }
         }
 
@@ -835,7 +1270,14 @@ pub(crate) fn tls_pump_report(
                     upstream_eof = true;
                     pending.clear();
                     why = PumpEnd::Client;
-                    io_err.get_or_insert_with(|| format!("client_write:{}", e.kind() as u32));
+                    if !matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    ) {
+                        io_err.get_or_insert_with(|| format!("client_write:{}", e.kind() as u32));
+                    }
                 }
             }
         }
@@ -856,9 +1298,11 @@ pub(crate) fn tls_pump_report(
                 Err(_) => {
                     pending_up.clear();
                     client_fin_pending = false;
+                    if !client_eof {
+                        why = PumpEnd::Upstream;
+                    }
                     client_eof = true;
                     upstream_eof = true;
-                    why = PumpEnd::Upstream;
                     io_err.get_or_insert_with(|| "upstream_write".to_string());
                 }
             }
@@ -916,7 +1360,14 @@ pub(crate) fn tls_pump_report(
                     } else {
                         client_fin_pending = true;
                     }
-                    io_err.get_or_insert_with(|| format!("client_read:{}", e.kind() as u32));
+                    if !matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    ) {
+                        io_err.get_or_insert_with(|| format!("client_read:{}", e.kind() as u32));
+                    }
                 }
             }
         }
@@ -931,9 +1382,11 @@ pub(crate) fn tls_pump_report(
                 Err(e) => {
                     pending_up.clear();
                     client_fin_pending = false;
+                    if !client_eof {
+                        why = PumpEnd::Upstream;
+                    }
                     client_eof = true;
                     upstream_eof = true;
-                    why = PumpEnd::Upstream;
                     io_err.get_or_insert_with(|| format!("upstream_tls_write:{}", e.kind() as u32));
                     break;
                 }
@@ -961,7 +1414,7 @@ pub(crate) fn tls_pump_report(
         thread::sleep(backoff);
         idle += backoff;
         backoff = (backoff * 2).min(crate::proxy::PUMP_MAX_SLEEP);
-        if idle_expired(idle, awaiting) {
+        if idle_expired(idle, awaiting, idle_limit) {
             why = if awaiting {
                 PumpEnd::NoAnswer
             } else {
@@ -1001,18 +1454,91 @@ pub(crate) fn tls_pump_report(
     }
 }
 
-pub fn tunnel(mut client: TcpStream, host: &str, _port: u16) -> Result<(), TcpStream> {
-    if crate::paid::enabled() || !available() {
+fn enabled_for_host(host: &str) -> bool {
+    if crate::settings::group_proxy_enabled() {
+        return true;
+    }
+    !crate::proxy::is_gate_host(host)
+        && crate::dns_forwarder::log_dir()
+            .join("free-gemini-enabled")
+            .is_file()
+}
+
+pub fn tunnel(client: TcpStream, host: &str, same_gemini_exit: bool) -> Result<(), TcpStream> {
+    tunnel_when(client, host, same_gemini_exit, true, || enabled_for_host(host))
+}
+
+/// Only an explicit WSL Gemini FREE launch uses this path. Windows keeps the
+/// licence, PC identity and the normal node authentication on the host.
+#[cfg(windows)]
+pub(crate) fn tunnel_wsl_gemini(client: TcpStream, host: &str) -> Result<(), TcpStream> {
+    if crate::proxy::is_gate_host(host) || !crate::proxy::gemini_origin(host) {
+        return Err(client);
+    }
+    tunnel_when(client, host, true, true, crate::settings::wsl_gemini_group_enabled)
+}
+
+/// The extension has its own explicit switch. Never include a browser
+/// destination in the relay log or forward an unrelated site via FREE.
+#[cfg(windows)]
+pub(crate) fn tunnel_browser(
+    client: TcpStream, host: &str, enabled: impl Fn() -> bool,
+) -> Result<(), TcpStream> {
+    if !crate::browser_web::free_host(host) {
+        return Err(client);
+    }
+    tunnel_when(client, host, true, false, enabled)
+}
+
+fn tunnel_when(
+    mut client: TcpStream, host: &str, same_gemini_exit: bool, record: bool, enabled: impl Fn() -> bool,
+) -> Result<(), TcpStream> {
+    let core = crate::proxy::is_gate_host(host);
+    if !enabled() || (core && !available()) {
         return Err(client);
     }
 
-    if let Some(key) = get_active_key() {
+    if let Some(key) = get_active_key().filter(|key| !paused(key)) {
+        if same_gemini_exit {
+            let needs_eu = {
+                ensure_pool(&key);
+                group_state()
+                    .lock()
+                    .ok()
+                    .is_some_and(|s| !s.servers.iter().any(|srv| is_direct_egress_host(&srv.host)))
+            };
+            if needs_eu {
+                ensure_pool_discovered(&key);
+            }
+        } else {
+            ensure_pool_discovered_async(&key);
+        }
         let route = group_route();
-        // The chosen server, then — if it fails — the next choice once.
-        for _ in 0..2 {
-            let (idx, server) = pick_server(&key);
+        let attempts = if same_gemini_exit {
+            3
+        } else if crate::proxy::is_antigravity_support_host(host) {
+            4
+        } else {
+            3
+        };
+        let mut tried: Vec<String> = Vec::new();
+        for _ in 0..attempts {
+            if !enabled() {
+                return Err(client);
+            }
+            let selected = if same_gemini_exit {
+                pick_gemini_server(&key, &tried)
+            } else {
+                pick_server(&key, &tried)
+            };
+            let Some((idx, server)) = selected else {
+                break;
+            };
             match open_agu2(&key, &server, false, host) {
                 Ok((tls, sock, leftover)) => {
+                    if !enabled() {
+                        return Err(client);
+                    }
                     let _active = ActiveGuard::new();
                     if client.write_all(crate::proxy::RESP_ESTABLISHED).is_err() {
                         return Ok(());
@@ -1020,47 +1546,72 @@ pub fn tunnel(mut client: TcpStream, host: &str, _port: u16) -> Result<(), TcpSt
                     crate::routes::note_used(crate::routes::Kind::Group);
                     #[cfg(not(target_os = "windows"))]
                     crate::routes::note_upstream_source(&sock);
-                    crate::dns_forwarder::log_proxy(&format!(
-                        "{} #{} -> {}",
-                        route.label(),
-                        idx + 1,
-                        host
-                    ));
+                    if record {
+                        crate::dns_forwarder::log_proxy(&format!(
+                            "{} #{} -> {}",
+                            route.label(),
+                            idx + 1,
+                            host
+                        ));
+                    }
 
-                    tls_pump(client, tls, sock, leftover, || true);
+                    let mut check_at = Instant::now();
+                    tls_pump(client, tls, sock, leftover, || {
+                        let now = Instant::now();
+                        if now < check_at {
+                            return true;
+                        }
+                        check_at = now + Duration::from_millis(250);
+                        enabled()
+                    });
                     return Ok(());
                 }
                 Err(why) => {
-                    crate::dns_forwarder::log_proxy(&format!(
-                        "{} #{}: {}",
-                        route.label(),
-                        idx + 1,
-                        scrub(&why)
-                    ));
-                    let pool = group_state().lock().unwrap().servers.len();
-                    set_tunnel_ok(&server, false);
-                    if pool < 2 {
-                        break;
+                    // A shared account limit follows this key across all nodes.
+                    if paused(&key) {
+                        return Err(client);
                     }
+                    if record {
+                        crate::dns_forwarder::log_proxy(&format!(
+                            "{} #{}: {}",
+                            route.label(),
+                            idx + 1,
+                            scrub(&why)
+                        ));
+                    }
+                    if core || (same_gemini_exit && !why.contains(" 404")) {
+                        set_tunnel_ok(&server, false);
+                    }
+                    tried.push(server);
                 }
             }
         }
-        route.health.note(false);
+        if core {
+            group_state().lock().unwrap().backoff(&key, Instant::now(), 350, unit_random());
+            route.health.note(false);
+        }
     }
     Err(client)
 }
 
 pub fn probe_health() {
-    if crate::paid::enabled() {
+    if !crate::settings::group_proxy_enabled() {
         return;
     }
-    let key = match get_active_key() {
+    let key = match get_active_key().filter(|key| !paused(key)) {
         Some(k) => k,
         None => return,
     };
 
     poll_pool(&key);
-    group_route().probe_with(|| probe_once(&key, true));
+    if !paused(&key) {
+        let started = Instant::now();
+        let result = probe_once(&key, true);
+        // A signed quota refusal during a probe is neutral for route health.
+        if !paused(&key) {
+            group_route().record_probe(started, result);
+        }
+    }
 }
 
 /// What a server says about itself, signed with this user's key.
@@ -1089,7 +1640,7 @@ fn fetch_status(key: &GroupKey, server: &str) -> Result<Status, String> {
     let auth =
         crate::group_key::auth_header(key, crate::hwid::pc_code(), ts, &nonce_hex, status_host);
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: x\r\nProxy-Authorization: {}\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: x\r\nX-AGU2-Limits: 1\r\nProxy-Authorization: {}\r\n\r\n",
         path, auth
     );
     rustls::Stream::new(&mut tls, &mut sock)
@@ -1124,8 +1675,8 @@ fn fetch_status(key: &GroupKey, server: &str) -> Result<Status, String> {
         .ok_or("нет ответа")?;
     let head = String::from_utf8_lossy(&raw[..end]).into_owned();
     let body = &raw[end + 4..];
-    if !head.lines().next().unwrap_or("").contains(" 200") {
-        note_refused(key);
+    if head.lines().next().and_then(|l| l.split_ascii_whitespace().nth(1)) != Some("200") {
+        note_refusal(&head, key, server, &nonce_hex, head.starts_with("HTTP/"));
         return Err("сервер отказал".to_string());
     }
     let sig = head
@@ -1140,7 +1691,8 @@ fn fetch_status(key: &GroupKey, server: &str) -> Result<Status, String> {
     if !crate::group_key::ct_eq(want.as_bytes(), sig.as_bytes()) {
         return Err("подпись не сходится".to_string());
     }
-    note_accepted(key);
+    group_state().lock().unwrap().note_accepted(key);
+    crate::net::note_reached();
     let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     Ok(Status {
         cpu: v["cpu"].as_i64().unwrap_or(-1),
@@ -1164,8 +1716,7 @@ fn fetch_status(key: &GroupKey, server: &str) -> Result<Status, String> {
     })
 }
 
-/// Asks every pool server how loaded it is, in parallel, and learns the
-/// servers they list. Then re-chooses (sticky while tunnels are open).
+/// Read a signed pool snapshot, then re-choose (sticky while tunnels are open).
 fn poll_pool(key: &GroupKey) {
     ensure_pool(key);
     // Any one server reports the whole pool's load (servers pull it from each
@@ -1183,7 +1734,13 @@ fn poll_pool(key: &GroupKey) {
     let mut asked = Vec::new();
     let mut results = Vec::new();
     for name in names.into_iter().take(STATUS_TRIES) {
+        if paused(key) {
+            return;
+        }
         let r = fetch_status(key, &name);
+        if paused(key) {
+            return;
+        }
         let done = r.is_ok();
         asked.push(name);
         results.push(r);
@@ -1195,7 +1752,7 @@ fn poll_pool(key: &GroupKey) {
 
     let mut state = group_state().lock().unwrap();
     // Results belong to this key's pool; a key changed meanwhile has its own.
-    if state.parsed.as_ref().map(key_id) != Some(key_id(key)) {
+    if state.parsed.as_ref() != Some(key) {
         return;
     }
     let mut learned = false;
@@ -1230,6 +1787,7 @@ fn poll_pool(key: &GroupKey) {
                 let bootstrap = (key.host.to_ascii_lowercase(), key.port);
                 if prune_unlisted(&mut state.servers, &bootstrap, &listed) {
                     state.current = None;
+                    state.gemini_server = None;
                     learned = true;
                 }
                 for name in st.servers.iter().chain(st.pool.iter().map(|(n, _)| n)) {
@@ -1237,7 +1795,10 @@ fn poll_pool(key: &GroupKey) {
                         if state.servers.len() < MAX_SERVERS
                             && !state.servers.iter().any(|s| s.host == h && s.port == p)
                         {
-                            state.servers.push(Server::new(h, p));
+                            let mut server = Server::new(h, p);
+                            server.cpu = st.pool.iter().find(|(n, _)| n == name)
+                                .map(|(_, cpu)| *cpu).filter(|cpu| *cpu >= 0);
+                            state.servers.push(server);
                             learned = true;
                         }
                     }
@@ -1249,6 +1810,7 @@ fn poll_pool(key: &GroupKey) {
             }
         }
     }
+    state.last_pool_poll = Some(Instant::now());
     let total = state.servers.len();
     let saved: Option<Vec<String>> =
         learned.then(|| state.servers.iter().map(Server::name).collect());
@@ -1274,18 +1836,25 @@ fn poll_pool(key: &GroupKey) {
         save_servers(key, names);
     }
     for name in retry {
+        if paused(key) {
+            return;
+        }
         let ok = probe_via(key, &name, false).is_ok();
-        set_tunnel_ok(&name, ok);
+        if !paused(key) {
+            set_tunnel_ok(&name, ok);
+        }
     }
-    pick_server(key);
+    let _ = pick_server(key, &[]);
 }
 
 /// One request to Google through the group server: proof the tunnel carries
 /// TLS end to end, not just that the CONNECT was accepted.
 fn probe_once(key: &GroupKey, force_refresh: bool) -> Result<(), String> {
-    let (_, server) = pick_server(key);
+    let (_, server) = pick_server(key, &[]).ok_or("нет сервера группы")?;
     let r = probe_via(key, &server, force_refresh);
-    set_tunnel_ok(&server, r.is_ok());
+    if !paused(key) {
+        set_tunnel_ok(&server, r.is_ok());
+    }
     r.map_err(|e| scrub(&e))
 }
 
@@ -1349,6 +1918,80 @@ fn probe_via(key: &GroupKey, server: &str, force_refresh: bool) -> Result<(), St
 mod tests {
     use super::*;
 
+    /// Opt-in smoke test for a single operator-selected member. Credentials
+    /// never leave the normal client protocol. Never print a pool address.
+    #[test]
+    #[ignore = "requires a configured FREE client and AIU_TEST_FREE_NODE in the signed pool"]
+    fn signed_member_serves_google_font() {
+        let member = std::env::var("AIU_TEST_FREE_NODE").expect("FREE_NODE_REQUIRED");
+        let settings = crate::settings::Settings::load();
+        // The explicit probe must not require changing the desktop route.
+        assert!(settings.group_proxy_configured(), "FREE_CONFIGURATION");
+        let key = crate::group_key::parse_key(&settings.group_key)
+            .ok()
+            .expect("FREE_CONFIGURATION");
+        ensure_pool(&key);
+        let bootstrap = Server::new(key.host.clone(), key.port).name();
+        let status = fetch_status(&key, &bootstrap).ok().expect("FREE_STATUS");
+        assert!(
+            valid_server_name(&member).is_some() && status.servers.contains(&member),
+            "FREE_MEMBERSHIP"
+        );
+        let target = "fonts.gstatic.com";
+        let (outer, sock, leftover) = open_agu2(&key, &member, true, target)
+            .map_err(|e| {
+                if e.contains(" 404") {
+                    "FREE_DENIED"
+                } else {
+                    "FREE_CONNECT"
+                }
+            })
+            .expect("FREE_TUNNEL");
+        assert!(leftover.is_empty(), "FREE_UNEXPECTED_DATA");
+        let budget = Some(Duration::from_secs(8));
+        sock.set_read_timeout(budget).unwrap();
+        sock.set_write_timeout(budget).unwrap();
+        let mut tunnel = rustls::StreamOwned::new(outer, sock);
+        let mut tls = ClientConnection::new(
+            crate::proxy::probe_config(),
+            ServerName::try_from(target).unwrap(),
+        )
+        .unwrap();
+        let mut stream = rustls::Stream::new(&mut tls, &mut tunnel);
+        stream
+            .write_all(
+                concat!(
+                    "GET /s/materialicons/v145/flUhRq6tzZclQEJ-Vdg-IuiaDsNZ.ttf HTTP/1.1\r\n",
+                    "Host: fonts.gstatic.com\r\nRange: bytes=0-63\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("FREE_FONT_TLS");
+        let mut response = Vec::new();
+        let mut buf = [0; 1024];
+        loop {
+            let n = stream.read(&mut buf).expect("FREE_FONT_READ");
+            assert!(n > 0 && response.len() < 16384, "FREE_FONT_INCOMPLETE");
+            response.extend_from_slice(&buf[..n]);
+            if let Some(end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+                if response.len() >= end + 8 {
+                    assert!(
+                        response.starts_with(b"HTTP/1.1 200 ")
+                            || response.starts_with(b"HTTP/1.1 206 "),
+                        "FREE_FONT_HTTP"
+                    );
+                    assert_eq!(
+                        &response[end + 4..end + 8],
+                        b"\0\x01\0\0",
+                        "FREE_FONT_MAGIC"
+                    );
+                    println!("FREE_FONT_OK");
+                    break;
+                }
+            }
+        }
+    }
+
     #[test]
     fn refusals_count_until_a_server_accepts_the_key() {
         let key = GroupKey {
@@ -1360,21 +2003,157 @@ mod tests {
             user_key: [0; 32],
         };
         let other = GroupKey { issued: 2, ..key.clone() };
+        let mut state = GroupState {
+            parsed: Some(key.clone()),
+            ..Default::default()
+        };
+        state.note_refused(&key);
+        state.note_refused(&other); // another key's refusal is not this key's
+        assert_eq!(state.refusals, 1);
+        state.note_refused(&key);
+        assert!(state.refusals >= REJECT_AFTER);
+        state.note_accepted(&other); // nor does another key's acceptance clear it
+        assert!(state.refusals >= REJECT_AFTER);
+        state.note_accepted(&key);
+        assert_eq!(state.refusals, 0);
+    }
+
+    #[test]
+    fn retirement_requires_a_fresh_authenticated_response() {
+        let key = GroupKey {
+            host: "h.example".into(), port: 443, tg: 12, code: "aaaaaaaa".into(),
+            issued: 10, user_key: [7; 32],
+        };
+        let other = GroupKey { issued: 11, user_key: [8; 32], ..key.clone() };
+        let make = |code: &str, reason: &str| {
+            let proof = hex::encode(hmac_sha256(&key.user_key,
+                format!("AGU2-REFUSAL\nonce\n{reason}").as_bytes()));
+            format!("HTTP/1.1 {code} x\r\nX-AGU2-Reason: {reason}\r\nX-AGU2-Proof: {proof}\r\n")
+        };
+        let retired = make("409", "superseded");
+        assert_eq!(signed_refusal(&retired, &key, "once"), Some("superseded"));
+        assert_eq!(signed_refusal(&retired, &key, "later"), None);
+        assert_eq!(signed_refusal(&retired, &other, "once"), None);
+        assert_eq!(signed_refusal(&make("429", "superseded"), &key, "once"), None);
+        assert_eq!(signed_refusal(&(retired + "X-AGU2-Proof: x\r\n"), &key, "once"), None);
+        assert_eq!(signed_refusal(&make("429", "connections"), &key, "once"), Some("connections"));
+        assert_eq!(signed_refusal(&make("429", "capacity"), &key, "once"), Some("capacity"));
+        assert_eq!(signed_refusal(&make("429", "capacity"), &key, "another"), None);
+        assert_eq!(signed_refusal("HTTP/1.1 404 Not Found\r\n", &key, "once"), None);
+
+        let mut state = GroupState { parsed: Some(key.clone()), ..Default::default() };
+        let now = Instant::now();
+        assert!(!state.retire(&other));
+        assert!(state.retire(&key));
+        assert!(state.active_key().is_none());
+        state.note_open(&key);
+        assert!(state.paused(&key, now + Duration::from_secs(3600)));
+        assert!(!state.paused(&other, now));
+        assert!(state.refusals >= REJECT_AFTER);
+    }
+
+    #[test]
+    fn quota_backoff_recovers_without_marking_the_key_dead() {
+        let key = GroupKey {
+            host: "h.example".into(), port: 443, tg: 12, code: "aaaaaaaa".into(),
+            issued: 10, user_key: [7; 32],
+        };
+        let mut state = GroupState { parsed: Some(key.clone()), ..Default::default() };
+        let now = Instant::now();
+        state.backoff(&key, now, 1500, 0.0);
+        state.backoff(&key, now, 1500, 1.0);
+        assert!(state.active_key().as_ref() == Some(&key));
+        assert!(state.paused(&key, now));
+        assert!(!state.paused(&key, now + Duration::from_millis(1500)));
+        state.backoff(&key, now + Duration::from_secs(2), 1500, 0.0);
+        assert!(state.paused(&key, now + Duration::from_secs(4)));
+        assert!(!state.paused(&key, now + Duration::from_secs(5)));
+        assert!(!state.retired && state.refusals == 0);
+    }
+
+    #[test]
+    fn capacity_moves_only_new_attempts_and_only_if_an_alternative_is_ready() {
+        let key = GroupKey {
+            host: "a.example".into(), port: 443, tg: 12, code: "aaaaaaaa".into(),
+            issued: 10, user_key: [7; 32],
+        };
+        let other = GroupKey { issued: 11, ..key.clone() };
+        let mut a = Server::new(key.host.clone(), 443);
+        a.cpu = Some(5);
+        let mut b = Server::new("b.example".into(), 443);
+        b.cpu = Some(85);
+        let mut s = GroupState {
+            parsed: Some(key.clone()), servers: vec![a, b], current: Some(0), ..Default::default()
+        };
+        let now = Instant::now();
+        s.note_limit(&other, "a.example:443", "capacity", now, 0.0);
+        assert!(s.retry_at.is_none() && s.servers[0].capacity_until.is_none());
+        s.note_limit(&key, "a.example:443", "capacity", now, 0.0);
+        s.note_limit(&key, "b.example:443", "capacity", now, 0.0);
+        assert!(s.paused(&key, now) && !s.paused(&key, now + Duration::from_secs(2)));
+        assert_eq!(s.retries, 1);
+        assert!(s.servers[1].capacity_until.is_none());
+        assert!(s.active_key().is_some() && s.servers[0].tunnel_ok && !s.servers[0].benched());
+        let pool = Mutex::new(s);
+        assert_eq!(pick_server_from(&pool, &key, &[]).unwrap().0, 1);
+        assert_eq!(pick_server_from(&pool, &key, &["b.example:443".into()]).unwrap().0, 0);
         {
-            let mut st = group_state().lock().unwrap();
-            st.parsed = Some(key.clone());
-            st.refusals = 0;
+            let mut s = pool.lock().unwrap();
+            s.servers[1].tunnel_ok = false;
         }
-        note_refused(&key);
-        note_refused(&other); // another key's refusal is not this key's
-        assert_eq!(group_state().lock().unwrap().refusals, 1);
-        note_refused(&key);
-        assert!(group_state().lock().unwrap().refusals >= REJECT_AFTER);
-        note_accepted(&other); // nor does another key's acceptance clear it
-        assert!(group_state().lock().unwrap().refusals >= REJECT_AFTER);
-        note_accepted(&key);
-        assert_eq!(group_state().lock().unwrap().refusals, 0);
-        group_state().lock().unwrap().parsed = None;
+        assert_eq!(pick_server_from(&pool, &key, &[]).unwrap().0, 0);
+        {
+            let mut s = pool.lock().unwrap();
+            s.servers[0].capacity_until = Some(now);
+            s.servers[1].tunnel_ok = true;
+        }
+        assert_eq!(pick_server_from(&pool, &key, &[]).unwrap().0, 0);
+    }
+
+    #[test]
+    fn account_limits_do_not_trigger_a_server_walk() {
+        let key = GroupKey {
+            host: "a.example".into(), port: 443, tg: 1, code: "aaaaaaaa".into(),
+            issued: 10, user_key: [2; 32],
+        };
+        for reason in ["connections", "networks", "frequency"] {
+            let mut s = GroupState {
+                parsed: Some(key.clone()), current: Some(0),
+                servers: vec![Server::new(key.host.clone(), 443), Server::new("b.example".into(), 443)],
+                ..Default::default()
+            };
+            let now = Instant::now();
+            s.note_limit(&key, "a.example:443", reason, now, 0.0);
+            assert!(s.paused(&key, now));
+            assert_eq!(s.paused(&key, now + Duration::from_secs(2)), reason == "networks");
+            assert!(s.servers.iter().all(|v| v.capacity_until.is_none()));
+            assert_eq!(s.current, Some(0));
+            assert!(s.active_key().is_some() && s.refusals == 0);
+        }
+    }
+
+    #[test]
+    fn connect_response_has_a_single_deadline_and_preserves_leftovers() {
+        let budget = Duration::from_secs(2);
+        let mut parts = [b"HTTP/1.1 200 OK\r\n\r".as_slice(), b"\nnext"].into_iter();
+        let (data, end) = connect_reply(budget, |left, b| {
+            assert!(!left.is_zero() && left <= budget);
+            let part = parts.next().unwrap();
+            b[..part.len()].copy_from_slice(part);
+            Ok(part.len())
+        }).unwrap();
+        assert_eq!(&data[end..], b"next");
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+            let mut calls = 0;
+            assert!(connect_reply(budget, |_, _| {
+                calls += 1;
+                assert_eq!(calls, 1);
+                Err(io::Error::from(kind))
+            }).is_err());
+        }
+        assert!(connect_reply(Duration::ZERO, |_, _| panic!("expired read")).is_err());
+        assert!(connect_reply(budget, |_, b| Ok(b.len())).is_err());
+        assert!(connect_reply(budget, |_, _| Ok(0)).is_err());
     }
 
     #[test]
@@ -1568,5 +2347,155 @@ mod tests {
         ] {
             assert_eq!(valid_server_name(bad), None, "{}", bad);
         }
+    }
+
+    #[test]
+    fn pick_server_skips_all_tried_names() {
+        let key = GroupKey {
+            host: "ag1.example.com".into(),
+            port: 443,
+            tg: 1,
+            code: "test".into(),
+            issued: 0,
+            user_key: [0u8; 32],
+        };
+        let mut s1 = Server::new("ag1.example.com".into(), 443);
+        s1.cpu = Some(10);
+        let mut s2 = Server::new("ag2.example.com".into(), 443);
+        s2.cpu = Some(20);
+        let pool = Mutex::new(GroupState {
+            parsed: Some(key.clone()),
+            servers: vec![s1, s2],
+            ..Default::default()
+        });
+        let first = pick_server_from(&pool, &key, &[]).unwrap();
+        let second = pick_server_from(&pool, &key, std::slice::from_ref(&first.1)).unwrap();
+        assert_ne!(first.1, second.1);
+        assert!(pick_server_from(&pool, &key, &[first.1, second.1]).is_none());
+    }
+
+    #[test]
+    fn idle_expired_respects_custom_paid_idle_limit() {
+        let paid_limit = Duration::from_secs(300);
+        assert!(!idle_expired(Duration::from_secs(120), false, paid_limit));
+        assert!(idle_expired(Duration::from_secs(301), false, paid_limit));
+        assert!(idle_expired(Duration::from_secs(61), false, IDLE_PAYLOAD_LIMIT));
+        assert!(!idle_expired(Duration::from_secs(301), true, paid_limit));
+    }
+
+    #[test]
+    fn direct_egress_host_recognizes_eu_nodes_and_skips_ag0_to_ag3() {
+        for ok in [
+            "ag-proxy4.nova-app.eu",
+            "ag-proxy5.nova-app.eu",
+            "AG-PROXY9.NOVA-APP.EU",
+            "ag-proxy11.nova-app.eu",
+            "ag-proxy12.nova-app.eu.",
+        ] {
+            assert!(is_direct_egress_host(ok), "expected EU direct-egress: {ok}");
+        }
+        for no in [
+            "ag-proxy.nova-app.eu",
+            "ag-proxy0.nova-app.eu",
+            "ag-proxy1.nova-app.eu",
+            "ag-proxy2.nova-app.eu",
+            "ag-proxy3.nova-app.eu",
+            "ag-proxyX.nova-app.eu",
+            "evil-ag-proxy4.nova-app.eu",
+            "ag-proxy4.example.com",
+        ] {
+            assert!(!is_direct_egress_host(no), "must skip non-EU node: {no}");
+        }
+    }
+
+    #[test]
+    fn pick_gemini_server_sticks_to_eu_node_and_fails_over_when_skipped_or_benched() {
+        let key = GroupKey {
+            host: "ag-proxy.nova-app.eu".into(),
+            port: 443,
+            tg: 1,
+            code: "testcode".into(),
+            issued: 1,
+            user_key: [1u8; 32],
+        };
+        let mut s1 = Server::new("ag-proxy.nova-app.eu".into(), 443);
+        s1.cpu = Some(1);
+        let mut s4 = Server::new("ag-proxy4.nova-app.eu".into(), 443);
+        s4.cpu = Some(20);
+        let mut s5 = Server::new("ag-proxy5.nova-app.eu".into(), 443);
+        s5.cpu = Some(25);
+        let pool = Mutex::new(GroupState {
+            parsed: Some(key.clone()),
+            servers: vec![s1, s4, s5],
+            ..Default::default()
+        });
+
+        let first = pick_gemini_server_from(&pool, &key, &[]).unwrap();
+        assert!(is_direct_egress_host(&first.1.split(':').next().unwrap()));
+        // Sticky on subsequent calls while healthy.
+        let again = pick_gemini_server_from(&pool, &key, &[]).unwrap();
+        assert_eq!(first, again);
+        // Fails over to the other EU node when the first is skipped.
+        let second = pick_gemini_server_from(&pool, &key, std::slice::from_ref(&first.1)).unwrap();
+        assert_ne!(first.1, second.1);
+        assert!(is_direct_egress_host(&second.1.split(':').next().unwrap()));
+        // Does not fall back to AG1 (non-EU) when all EU nodes are unavailable.
+        assert!(pick_gemini_server_from(&pool, &key, &[first.1.clone(), second.1.clone()]).is_none());
+
+        // Benched EU node is skipped even without `skip`.
+        {
+            let mut st = pool.lock().unwrap();
+            st.servers[second.0].benched_until = Some(Instant::now() + Duration::from_secs(60));
+        }
+        let recovered = pick_gemini_server_from(&pool, &key, &[]).unwrap();
+        assert_eq!(recovered.1, first.1);
+    }
+
+    #[test]
+    fn tunnel_failure_cooldown_recovers_after_expiry() {
+        let mut s = Server::new("ag-proxy4.nova-app.eu".into(), 443);
+        let now = Instant::now();
+        assert!(s.tunnel_ready(now));
+        s.tunnel_ok = false;
+        s.tunnel_bad_until = Some(now + TUNNEL_FAIL_COOLDOWN);
+        assert!(!s.tunnel_ready(now));
+        assert!(!s.tunnel_ready(now + TUNNEL_FAIL_COOLDOWN - Duration::from_secs(1)));
+        assert!(s.tunnel_ready(now + TUNNEL_FAIL_COOLDOWN));
+    }
+
+    #[test]
+    fn tls_pump_reports_upstream_on_upstream_io_error() {
+        // Connect a loopback socket pair and abruptly reset the upstream end
+        // while the client end remains open so `tls_pump_report` encounters an
+        // upstream TLS/IO error before `client_eof`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_sock = TcpStream::connect(addr).unwrap();
+        let (server_client, _) = listener.accept().unwrap();
+        drop(server_client);
+
+        let up_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_sock = TcpStream::connect(up_addr).unwrap();
+        let (mut up_peer, _) = up_listener.accept().unwrap();
+        // Send garbage non-TLS bytes so rustls errors in `process_new_packets`.
+        up_peer.write_all(b"NOT_TLS_RECORD_DATA_").unwrap();
+        let _ = up_peer.shutdown(std::net::Shutdown::Both);
+
+        let tls = ClientConnection::new(
+            agu2_config(),
+            ServerName::try_from("example.com".to_string()).unwrap(),
+        )
+        .unwrap();
+        let outcome = tls_pump_report_with_idle(
+            client_sock,
+            tls,
+            up_sock,
+            Vec::new(),
+            Duration::from_secs(2),
+            || true,
+        );
+        assert_eq!(outcome.why, PumpEnd::Upstream);
+        assert!(outcome.io_err.is_some());
     }
 }

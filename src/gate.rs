@@ -1,4 +1,4 @@
-//! What the bypass is doing about the region 400, written where the window can
+﻿//! What the bypass is doing about the region 400, written where the window can
 //! read it — and the window's own live watch of the client's log.
 //!
 //! The watch that *acts* lives in the relay (`ls_log::poll` →
@@ -78,8 +78,13 @@ pub struct Report {
     /// code, empty until measured).
     pub tunnel: bool,
     pub vpn_exit: String,
-    /// At least one open gate connection uses a VPN source interface.
+    /// At least one forwarded connection uses a VPN source interface.
     pub vpn_traffic: bool,
+    /// Product only, never the adapter alias, server or network name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn_product: Option<String>,
+    /// The relay mapped every active upstream source to a physical adapter.
+    pub physical_traffic: bool,
     /// The route table, best first, for the report the window copies out.
     pub routes: Vec<crate::routes::Row>,
     /// The relay generation that wrote this.
@@ -94,6 +99,9 @@ pub struct Report {
     /// When this relay process started. With `reached_at` it tells a relay that
     /// is cut off from one that has only just started (`cut_off`).
     pub started_at: u64,
+    /// True when PAID mode is active and no IDE uses FREE, so the relay pauses
+    /// background FREE probes intentionally (must not trigger `cut_off`).
+    pub free_probes_paused: bool,
     /// The relay's own exe - the file an antivirus exception has to name.
     pub exe: String,
 }
@@ -180,7 +188,7 @@ impl Report {
     /// later publishes `reached_at`: an older one, or the Linux proxy (which
     /// writes this file only to record a blocker), is never called cut off.
     pub fn cut_off(&self) -> bool {
-        if self.started_at == 0 || self.version < 32 {
+        if self.started_at == 0 || self.version < 32 || self.free_probes_paused {
             return false;
         }
         let now = now_unix();
@@ -217,9 +225,12 @@ impl Report {
             && self.tunnel == other.tunnel
             && self.vpn_exit == other.vpn_exit
             && self.vpn_traffic == other.vpn_traffic
+            && self.vpn_product == other.vpn_product
+            && self.physical_traffic == other.physical_traffic
             && self.blockers == other.blockers
             && self.reached_at == other.reached_at
             && self.started_at == other.started_at
+            && self.free_probes_paused == other.free_probes_paused
             && self.exe == other.exe
     }
 }
@@ -304,10 +315,13 @@ pub struct Now<'a> {
     pub tunnel: bool,
     pub vpn_exit: &'a str,
     pub routes: Vec<crate::routes::Row>,
+    pub free_probes_paused: bool,
 }
 
 /// Called once per warm pass with what the relay is doing now.
 pub fn publish(now: Now<'_>) {
+    #[cfg(windows)]
+    let forwarded = crate::relay_traffic::sample();
     update(|r| {
         if let Some(route) = now.route {
             r.route = route.to_string();
@@ -317,11 +331,21 @@ pub fn publish(now: Now<'_>) {
         r.loopback = now.loopback;
         r.tunnel = now.tunnel;
         r.vpn_exit = now.vpn_exit.to_string();
+        #[cfg(windows)]
+        {
+            r.vpn_traffic = matches!(forwarded, Some(crate::relay_traffic::Link::Vpn(_)));
+            r.vpn_product = match forwarded {
+                Some(crate::relay_traffic::Link::Vpn(Some(name))) => Some(name.to_string()),
+                _ => None,
+            };
+            r.physical_traffic = forwarded == Some(crate::relay_traffic::Link::Physical);
+        }
         #[cfg(not(target_os = "windows"))]
         {
             r.vpn_traffic = crate::netif::sources_use_vpn(&crate::routes::open_upstream_sources());
         }
         r.routes = now.routes;
+        r.free_probes_paused = now.free_probes_paused;
         r.version = crate::dns_forwarder::RELAY_VERSION;
         r.reached_at = crate::net::last_reached();
         if r.exe.is_empty() {
@@ -435,6 +459,8 @@ pub struct View {
     pub seen: Option<crate::ls_log::Sighting>,
     /// The newest model answer in the client's log, the same way.
     pub answered: Option<crate::ls_log::Sighting>,
+    /// Exact local wall-clock `second_of_day` from the newest `answered` log line.
+    pub answered_stamp: Option<u32>,
     /// Generation connection drops over the same horizon as answers.
     pub dropped: Option<crate::ls_log::Sighting>,
     /// The newest refusal over the same horizon as `answered`. `seen` stops at
@@ -448,8 +474,13 @@ pub struct View {
     pub overloaded: Option<crate::ls_log::Overload>,
     /// The account's credentials refused (401), inside `RECENT`.
     pub unauthorized: Option<crate::ls_log::Sighting>,
+    pub account_location: Option<crate::ls_log::Sighting>,
     /// Google-side failures (503/429/500) over the answers' horizon, for the report.
     pub server_errors: Option<crate::ls_log::Sighting>,
+    /// Direct socket blocked locally by Windows WFP (error 10013) inside `RECENT`.
+    pub direct_blocked_10013: Option<crate::ls_log::Sighting>,
+    /// Third-party local endpoint/proxy on port 8047 inside `RECENT`.
+    pub third_party_8047: Option<crate::ls_log::Sighting>,
     /// The relay's record, or `None` when there is none or it has gone stale.
     pub relay: Option<Report>,
     /// Whether this window reaches the internet, asked only while the relay is
@@ -492,10 +523,13 @@ pub fn classify_forwarder_line(raw: &str) -> Option<(crate::ops::Level, String)>
     {
         return None;
     }
-    let level = if trimmed.contains("PAID отказ")
+    let level = if trimmed.contains("Телеметрия заблокирована") {
+        crate::ops::Level::Ok
+    } else if trimmed.contains("PAID отказ")
         || trimmed.contains("PAID обрыв")
-        || trimmed.contains("Платный шлюз отклонил")
-        || trimmed.contains("Нет связи с платным шлюзом")
+        || trimmed.contains("Сервер PAID отклонил")
+        || trimmed.contains("Нет связи с сервером PAID")
+        || trimmed.contains(crate::ls_log::ACCOUNT_LOCATION_NOTICE)
         || trimmed.contains("обрыв соединения при ответе модели")
         || trimmed.contains("not started:")
     {
@@ -507,6 +541,9 @@ pub fn classify_forwarder_line(raw: &str) -> Option<(crate::ops::Level, String)>
         || trimmed.contains("Проверка срока лицензии PAID")
         || trimmed.contains("PASSTHROUGH")
         || trimmed.contains("мимо обхода")
+        || trimmed.contains("блокировка WFP 10013")
+        || trimmed.contains("требуют перезапуска")
+        || trimmed.contains("изменился (")
     {
         crate::ops::Level::Warn
     } else if trimmed.contains("модель ответила") {
@@ -637,12 +674,16 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
     // forward without reading the file again.
     let mut found: Option<(crate::ls_log::Sighting, Instant)> = None;
     let mut answered: Option<(crate::ls_log::Sighting, Instant)> = None;
+    let mut answered_stamp: Option<u32> = None;
     let mut dropped: Option<(crate::ls_log::Sighting, Instant)> = None;
     let mut refused_long: Option<(crate::ls_log::Sighting, Instant)> = None;
     let mut verify: Option<(crate::ls_log::Verification, Instant)> = None;
     let mut overloaded: Option<(crate::ls_log::Overload, Instant)> = None;
     let mut server_errors: Option<(crate::ls_log::Sighting, Instant)> = None;
     let mut unauthorized: Option<(crate::ls_log::Sighting, Instant)> = None;
+    let mut account_location: Option<(crate::ls_log::Sighting, Instant)> = None;
+    let mut direct_blocked_10013: Option<(crate::ls_log::Sighting, Instant)> = None;
+    let mut third_party_8047: Option<(crate::ls_log::Sighting, Instant)> = None;
     // The first tick scans whatever is already there: a user who hits the gate
     // and *then* opens this window is the case this whole path exists for.
     let mut scan = true;
@@ -692,15 +733,28 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
             let h = crate::ls_log::history(&logs, RECENT, ANSWER_RECENT);
             let at = Instant::now();
             found = h.refused_recent.map(|s| (s, at)).or(found);
+            if h.answered.is_some() {
+                answered_stamp = h.answered_stamp;
+            }
             answered = h.answered.map(|s| (s, at)).or(answered);
             dropped = h.dropped.map(|s| (s, at)).or(dropped);
             refused_long = h.refused.map(|s| (s, at)).or(refused_long);
             verify = h.verify.map(|v| (v, at)).or(verify);
             overloaded = h.overloaded.map(|o| (o, at)).or(overloaded);
             unauthorized = h.unauthorized.map(|s| (s, at)).or(unauthorized);
+            account_location = h.account_location.map(|s| (s, at)).or(account_location);
             server_errors = h.server_errors.map(|s| (s, at)).or(server_errors);
+            direct_blocked_10013 = h
+                .direct_blocked_10013
+                .map(|s| (s, at))
+                .or(direct_blocked_10013);
+            third_party_8047 = h.third_party_8047.map(|s| (s, at)).or(third_party_8047);
         }
 
+        let view_answered = answered.and_then(|(s, at)| {
+            let ago = s.ago + at.elapsed();
+            (ago <= ANSWER_RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
+        });
         let view = View {
             // Carried forward rather than re-read. `count` is as of the last
             // scan, which is exact whenever anything is happening — a client
@@ -710,10 +764,8 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
                 let ago = s.ago + at.elapsed();
                 (ago <= RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
             }),
-            answered: answered.and_then(|(s, at)| {
-                let ago = s.ago + at.elapsed();
-                (ago <= ANSWER_RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
-            }),
+            answered: view_answered,
+            answered_stamp: view_answered.and(answered_stamp),
             dropped: dropped.and_then(|(s, at)| {
                 let ago = s.ago + at.elapsed();
                 (ago <= ANSWER_RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
@@ -737,15 +789,30 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
                 let ago = s.ago + at.elapsed();
                 (ago <= RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
             }),
+            account_location: account_location.and_then(|(s, at)| {
+                let ago = s.ago + at.elapsed();
+                (ago <= crate::ls_log::ACCOUNT_LOCATION_RECENT)
+                    .then_some(crate::ls_log::Sighting { ago, ..s })
+            }),
             server_errors: server_errors.and_then(|(s, at)| {
                 let ago = s.ago + at.elapsed();
                 (ago <= ANSWER_RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
+            }),
+            direct_blocked_10013: direct_blocked_10013.and_then(|(s, at)| {
+                let ago = s.ago + at.elapsed();
+                (ago <= RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
+            }),
+            third_party_8047: third_party_8047.and_then(|(s, at)| {
+                let ago = s.ago + at.elapsed();
+                (ago <= RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
             }),
             relay: read().filter(|r| !r.is_stale()),
             net_ok: None,
         };
         let mut view = view;
-        if view.relay.as_ref().is_some_and(Report::cut_off) {
+        if view.relay.as_ref().is_some_and(Report::cut_off)
+            && !crate::dns_forwarder::free_checks_paused()
+        {
             // A minute of it first: a machine back from sleep reads as cut off
             // until the relay's first answer lands a few seconds later, and a
             // card about the antivirus for that would be a false alarm.
@@ -820,9 +887,13 @@ fn worth_sending(fresh: &View, shown: &View) -> bool {
     };
     newer(fresh.seen, shown.seen)
         || newer(fresh.answered, shown.answered)
+        || (fresh.answered.is_some() && fresh.answered_stamp != shown.answered_stamp)
         || newer(fresh.dropped, shown.dropped)
         || newer(fresh.refused_long, shown.refused_long)
         || newer(fresh.unauthorized, shown.unauthorized)
+        || newer(fresh.account_location, shown.account_location)
+        || newer(fresh.direct_blocked_10013, shown.direct_blocked_10013)
+        || newer(fresh.third_party_8047, shown.third_party_8047)
         || verify_changed
         || overload_changed
 }
@@ -846,12 +917,16 @@ mod tests {
         let shown = View {
             seen: seen(120, 2),
             answered: None,
+            answered_stamp: None,
             dropped: None,
             refused_long: None,
             verify: None,
             overloaded: None,
             server_errors: None,
             unauthorized: None,
+            account_location: None,
+            direct_blocked_10013: None,
+            third_party_8047: None,
             relay: None,
             net_ok: None,
         };
@@ -953,12 +1028,16 @@ mod tests {
         let shown = View {
             seen: None,
             answered: None,
+            answered_stamp: None,
             dropped: None,
             refused_long: None,
             verify: None,
             overloaded: None,
             server_errors: None,
             unauthorized: None,
+            account_location: None,
+            direct_blocked_10013: None,
+            third_party_8047: None,
             relay: Some(base),
             net_ok: None,
         };
@@ -1051,13 +1130,22 @@ mod tests {
             ..r.clone()
         }
         .cut_off());
-        assert!(!Report { started_at: 0, ..r }.cut_off());
+        assert!(!Report { started_at: 0, ..r.clone() }.cut_off());
+        assert!(!Report {
+            free_probes_paused: true,
+            ..r
+        }
+        .cut_off());
     }
 
     #[test]
     fn forwarder_line_classification_and_delta_reader_skip_secrets() {
         assert_eq!(
-            classify_forwarder_line("22:50:57 proxy        PAID отказ [conn=abc123] host=daily-cloudcode-pa.googleapis.com:443 via=eu1-aiu.nova-app.eu:443 stage=pre_connect_status status=503 reason=store_timeout — Сбой проверки лицензии на Витрине (503)").map(|(l, _)| l),
+            classify_forwarder_line(crate::ls_log::ACCOUNT_LOCATION_NOTICE).map(|(l, _)| l),
+            Some(crate::ops::Level::Err)
+        );
+        assert_eq!(
+            classify_forwarder_line("22:50:57 proxy        PAID отказ [conn=abc123] host=daily-cloudcode-pa.googleapis.com:443 stage=pre_connect_status status=503 reason=store_timeout — Сбой проверки лицензии на Витрине (503)").map(|(l, _)| l),
             Some(crate::ops::Level::Err)
         );
         assert_eq!(
@@ -1065,7 +1153,7 @@ mod tests {
             Some(crate::ops::Level::Err)
         );
         assert_eq!(
-            classify_forwarder_line("23:07:31 proxy        модель ответила (x1) — маршрут «платный шлюз (PAID)»").map(|(l, _)| l),
+            classify_forwarder_line("23:07:31 proxy        модель ответила (x1) — маршрут «сервер режима PAID»").map(|(l, _)| l),
             Some(crate::ops::Level::Ok)
         );
         assert!(classify_forwarder_line("22:50:00 proxy        Proxy-Authorization: Device SECRET.PROOF").is_none());
@@ -1077,7 +1165,7 @@ mod tests {
         let log_file = dir.join("forwarder.log");
         std::fs::write(
             &log_file,
-            "00:00:01 proxy        PAID -> daily-cloudcode-pa.googleapis.com:443 [conn=c1] via=eu1:443\n",
+            "00:00:01 proxy        PAID -> daily-cloudcode-pa.googleapis.com:443 [conn=c1]\n",
         )
         .unwrap();
         let mut offset = None;

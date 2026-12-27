@@ -22,7 +22,25 @@
 Без графического сеанса (сервер по SSH) анлокер сам откроется прямо в
 терминале. Или без архива, одной командой:
 
-    curl -fsSL https://raw.githubusercontent.com/confeden/Antigravity/main/tui.sh | sh
+    curl -fsSL https://raw.githubusercontent.com/confeden/AI-Unlocker/main/tui.sh | sh
+
+## Antigravity через PAID
+
+В Linux доступны Antigravity 2.0, Antigravity IDE и Antigravity CLI.
+
+Подключите лицензию PAID в AI Unlocker и войдите в аккаунт Google в обычном
+Antigravity. На вкладке **«Интеграция»** выберите **PAID** в строке клиента.
+Закройте приложение и его фоновые процессы, затем откройте его обычным ярлыком.
+Для CLI, установленного в домашнем каталоге, используйте обычную команду `agy`.
+Для прямого запуска в обход ярлыка используйте `ag_unlocker --paid-launch`
+с идентификатором клиента (`antigravity-desktop`, `antigravity-ide` или
+`antigravity-cli`).
+
+Нужны `bubblewrap`, доступные пользовательские пространства имён Linux и
+`xdg-dbus-proxy` для доступа к связке ключей. Для графических клиентов нужна
+сессия Wayland. Прямые IP-соединения из запущенного через PAID экземпляра и его
+дочерних процессов блокируются отдельным сетевым пространством. Рабочие файлы
+в домашнем каталоге остаются доступны, в том числе находящиеся там Unix-сокеты.
 
 ## Как отключить
 

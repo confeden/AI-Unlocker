@@ -181,7 +181,11 @@ impl Route {
 
     pub(crate) fn probe_with(&self, probe_fn: impl FnOnce() -> Result<(), String>) {
         let started = Instant::now();
-        match probe_fn() {
+        self.record_probe(started, probe_fn());
+    }
+
+    pub(crate) fn record_probe(&self, started: Instant, result: Result<(), String>) {
+        match result {
             Ok(()) => {
                 crate::routes::record(self.kind, started.elapsed());
                 self.health.revive("проверка прошла");
@@ -328,7 +332,7 @@ pub fn available() -> bool {
     configured().is_some() && OWN.usable()
 }
 
-fn basic(auth: &str) -> String {
+pub(crate) fn basic(auth: &str) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let data = auth.as_bytes();
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);

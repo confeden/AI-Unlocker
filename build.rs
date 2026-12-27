@@ -71,6 +71,10 @@ fn token_for(seed: &str, sep: &str, version: &str) -> String {
 }
 
 fn main() {
+    if env::var("TARGET").as_deref() == Ok("x86_64-apple-darwin") {
+        // Leave room for LC_CODE_SIGNATURE when the Universal 2 bundle is signed.
+        println!("cargo:rustc-link-arg-bin=ag_unlocker=-Wl,-headerpad,0x1000");
+    }
     println!("cargo:rerun-if-changed=src/canary.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=AG_FULL_VERSION");
@@ -120,10 +124,9 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(relay)");
     println!("cargo:rerun-if-changed=.relay_key");
     println!("cargo:rerun-if-changed=src/relay.rs");
-    // Off by default since 2.22.0: xbox took the relay down (2026-10-09 - its
-    // address now serves an unrelated nginx and answers CONNECT with 400), so the
-    // route only cost a failed handshake before benching itself. The files stay
-    // local; `AG_WITH_RELAY=1` compiles the route back in if it returns.
+    // Off by default since 2.22.0: the external relay went down (2026-10-09), so
+    // the route only cost a failed handshake before benching itself. The files
+    // stay local; `AG_WITH_RELAY=1` compiles the route back in if it returns.
     println!("cargo:rerun-if-env-changed=AG_WITH_RELAY");
     let relay = std::env::var("AG_WITH_RELAY").is_ok_and(|v| v == "1")
         && Path::new("src/relay.rs").exists()
@@ -204,14 +207,14 @@ fn main() {
         // visible in the file's Properties dialog without any tooling.
         res.set(
             "LegalTrademarks",
-            "Antigravity Unlocker (c) 2026 Brent - github.com/confeden/Antigravity",
+            "AI Unlocker (c) 2026 Brent - github.com/confeden/AI-Unlocker",
         );
         res.set(
             "Comments",
             &format!(
-                "Antigravity Unlocker (c) 2026 Brent, t.me/nova_txt. \
-                 Origin: github.com/confeden/Antigravity. \
-                 Non-Commercial & Restricted Use License - derivative works not permitted. \
+                "AI Unlocker (c) 2026 Brent, t.me/nova_txt. \
+                 Origin: github.com/confeden/AI-Unlocker. \
+                 Source-Available Restricted Use License - derivative works not permitted. \
                  mark {} build {}",
                 static_canary, release_token
             ),
@@ -219,6 +222,23 @@ fn main() {
         let full_version = env::var("AG_FULL_VERSION").unwrap_or_else(|_| version.clone());
         res.set("FileVersion", &full_version);
         res.set("ProductVersion", &full_version);
+        res.set_manifest(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>"#,
+        );
         res.compile().unwrap();
     }
 }

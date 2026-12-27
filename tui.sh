@@ -1,12 +1,12 @@
 #!/bin/sh
 # AI Unlocker — терминальный режим одной командой (Linux x86-64):
 #
-#   curl -fsSL https://raw.githubusercontent.com/confeden/Antigravity/main/tui.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/confeden/AI-Unlocker/main/tui.sh | sh
 #
 # Устанавливает последний релиз в профиль пользователя и открывает TUI.
 set -eu
 
-REPO="confeden/Antigravity"
+REPO="confeden/AI-Unlocker"
 DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ag-unlocker"
 BIN="$DIR/ag_unlocker"
 UPDATED=

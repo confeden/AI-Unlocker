@@ -150,6 +150,102 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool, label: &str) -> e
     }
 }
 
+/// A three-stop switch with the same track, accent and travel time as switch().
+/// Each position is an independent keyboard and pointer target.
+#[cfg(windows)]
+pub fn three_way_switch(
+    ui: &mut egui::Ui,
+    labels: [&str; 3],
+    current: usize,
+    enabled: bool,
+) -> Option<usize> {
+    let colors = theme::palette(ui);
+    let (outer, response) = ui.allocate_exact_size(egui::vec2(180.0, 30.0), Sense::hover());
+    let track = outer.shrink2(egui::vec2(1.0, 2.0));
+    let radius = CornerRadius::same(13);
+    let segment = outer.width() / 3.0;
+    let position = ui
+        .ctx()
+        .animate_value_with_time(response.id, current as f32, 0.12);
+    let selection = egui::Rect::from_min_size(
+        outer.min + egui::vec2(position * segment, 0.0),
+        egui::vec2(segment, outer.height()),
+    )
+    .shrink2(egui::vec2(2.5, 3.5));
+    let tint = |color: egui::Color32| {
+        if enabled {
+            color
+        } else {
+            color.gamma_multiply(0.5)
+        }
+    };
+    ui.painter().rect_filled(track, radius, colors.chrome);
+    ui.painter().rect_stroke(
+        track,
+        radius,
+        Stroke::new(1.0, colors.line),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().rect_filled(
+        selection,
+        radius,
+        tint(if current == 0 {
+            colors.muted
+        } else {
+            colors.accent
+        }),
+    );
+    let mut changed = None;
+    for (index, label) in labels.into_iter().enumerate() {
+        let rect = egui::Rect::from_min_size(
+            outer.min + egui::vec2(index as f32 * segment, 0.0),
+            egui::vec2(segment, outer.height()),
+        );
+        let active = current == index;
+        let item = ui.interact(
+            rect,
+            response.id.with(index),
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        item.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, active, label)
+        });
+        if enabled && !active && item.clicked() {
+            changed = Some(index);
+        }
+        let ink = if selection.contains(rect.center()) {
+            colors.on_accent
+        } else if enabled && (item.hovered() || item.has_focus()) {
+            colors.accent_text
+        } else {
+            colors.muted
+        };
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(11.5),
+            tint(ink),
+        );
+        if enabled {
+            if item.has_focus() {
+                ui.painter().rect_stroke(
+                    rect.shrink(1.0),
+                    radius,
+                    Stroke::new(1.0, colors.accent_text),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            item.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+    }
+    changed
+}
+
 /// The switch target and the gap separating it from the row label.
 pub const SWITCH_COLUMN: f32 = 46.0;
 
@@ -226,6 +322,48 @@ pub fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
     ui.add_enabled(enabled, btn)
 }
 
+/// A compact accent for actions shown alongside other controls.
+pub(super) fn compact_accent(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let colors = theme::palette(ui);
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(text).color(colors.accent_text).strong())
+            .fill(colors.soft)
+            .stroke(Stroke::new(1.0, colors.line))
+            .corner_radius(CornerRadius::same(theme::RADIUS_SMALL)),
+    )
+}
+
+/// A compact green-tinted accent matching the FREE action button style.
+pub(super) fn green_compact_accent(
+    ui: &mut egui::Ui,
+    text: &str,
+    enabled: bool,
+) -> egui::Response {
+    if ui.visuals().dark_mode {
+        return compact_accent(ui, text, enabled);
+    }
+    if !enabled {
+        return ui.add_enabled(enabled, egui::Button::new(text));
+    }
+    let glow = |alpha| egui::Color32::from_rgba_unmultiplied(39, 245, 178, alpha);
+    let response = ui.add(
+        egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE))
+            .fill(egui::Color32::from_rgb(18, 92, 74))
+            .stroke(Stroke::new(1.0, glow(190))),
+    );
+    if ui.is_rect_visible(response.rect) {
+        let alpha = if response.hovered() { 74 } else { 46 };
+        ui.painter().rect_stroke(
+            response.rect.expand(1.0),
+            CornerRadius::same(5),
+            Stroke::new(2.0, glow(alpha)),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response
+}
+
 /// A quiet outlined button: everything that is not *the* action.
 pub fn ghost(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(text).color(theme::palette(ui).text))
@@ -267,6 +405,35 @@ pub fn info_button(ui: &mut egui::Ui, lit: bool) -> egui::Response {
         .on_hover_text("Что это")
 }
 
+/// Circular hover-only tooltip button with a geometric `i` glyph (no click spoiler).
+pub fn tooltip_button(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let colors = theme::palette(ui);
+        let hovered = resp.hovered();
+        let center = rect.center();
+        let fill = if hovered { colors.soft } else { colors.sunken };
+        let border = if hovered { colors.accent } else { colors.line };
+        let ink = if hovered {
+            colors.accent_text
+        } else {
+            colors.muted
+        };
+        let painter = ui.painter();
+        painter.circle(center, 8.25, fill, Stroke::new(1.0, border));
+        painter.circle_filled(center + egui::vec2(0.0, -3.2), 1.05, ink);
+        painter.line_segment(
+            [center + egui::vec2(0.0, -0.7), center + egui::vec2(0.0, 4.0)],
+            Stroke::new(1.6, ink),
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::Help)
+        .on_hover_ui(|ui| {
+            ui.set_max_width(340.0);
+            ui.label(egui::RichText::new(tooltip).size(12.0));
+        })
+}
+
 /// A coloured status dot, for install rows and provider rows.
 pub fn dot(ui: &mut egui::Ui, color: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
@@ -284,4 +451,29 @@ pub fn badge(ui: &mut egui::Ui, text: &str, fill: egui::Color32, ink: egui::Colo
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).size(11.0).strong().color(ink));
         });
+}
+
+/// Compact pill badge marking features still in beta testing.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn beta_badge(ui: &mut egui::Ui) {
+    let colors = theme::palette(ui);
+    let fill = if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(0x46, 0x37, 0x24)
+    } else {
+        egui::Color32::from_rgb(0xfd, 0xf2, 0xe2)
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("BETA")
+                    .size(11.0)
+                    .strong()
+                    .color(colors.warn),
+            );
+        })
+        .response
+        .on_hover_text("Функция недавно портирована на macOS и находится в стадии тестирования");
 }

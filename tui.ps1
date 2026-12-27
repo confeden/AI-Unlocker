@@ -1,7 +1,7 @@
 # AI Unlocker - terminal mode in one command (Windows 10/11):
 #
-#   PowerShell:  irm https://raw.githubusercontent.com/confeden/Antigravity/main/tui.ps1 | iex
-#   cmd:         powershell -NoProfile -c "irm https://raw.githubusercontent.com/confeden/Antigravity/main/tui.ps1 | iex"
+#   PowerShell:  irm https://raw.githubusercontent.com/confeden/AI-Unlocker/main/tui.ps1 | iex
+#   cmd:         powershell -NoProfile -c "irm https://raw.githubusercontent.com/confeden/AI-Unlocker/main/tui.ps1 | iex"
 #
 # Installs the latest Windows release for the current user and opens its TUI.
 # An elevated console is only needed for the privileged DNS features.
@@ -21,7 +21,7 @@
     [Net.ServicePointManager]::SecurityProtocol =
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    $repo = 'confeden/Antigravity'
+    $repo = 'confeden/AI-Unlocker'
     $exe = Join-Path $env:LOCALAPPDATA 'Programs\AI Unlocker\ag_unlocker.exe'
     $installed = $null
     $updated = $false

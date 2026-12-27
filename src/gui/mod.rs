@@ -5,7 +5,6 @@
 
 mod icon;
 mod main_view;
-#[cfg(windows)]
 mod paid_activation;
 pub(crate) mod renderer;
 pub(crate) mod report;
@@ -14,6 +13,8 @@ pub(crate) mod status;
 mod store_test;
 mod theme;
 mod widgets;
+#[cfg(windows)]
+mod web_extension;
 #[cfg(windows)]
 mod windows_controls;
 mod update_controls;
@@ -27,6 +28,7 @@ use crate::settings::Settings;
 use crate::update::{self, ReleaseInfo};
 
 pub const TELEGRAM_GROUP_URL: &str = "https://t.me/nova_txt";
+pub const TELEGRAM_KEYS_URL: &str = "https://t.me/nova_txt/69864";
 pub const DONATE_URL: &str = "https://nova.gratis/donate/";
 
 const WIN_W: f32 = 940.0;
@@ -43,13 +45,15 @@ enum Screen {
 
 pub struct App {
     screen: Screen,
-    #[cfg(windows)]
     paid_activation: paid_activation::PaidActivation,
     #[cfg(debug_assertions)]
     store_test: Option<store_test::Activation>,
-    /// Raised when a newer release is on GitHub.
+    /// Raised when a newer release is available.
     update: Option<ReleaseInfo>,
-    update_rx: Receiver<Option<ReleaseInfo>>,
+    update_watcher: update::UpdateWatcher,
+    update_rx: Receiver<update::UpdateEvent>,
+    update_status: update::CheckStatus,
+    last_update_error: Option<String>,
     app_update: update_controls::Update,
     #[cfg(windows)]
     startup: windows_controls::Startup,
@@ -76,6 +80,7 @@ pub struct App {
 
     own_proxy_input: String,
     custom_dns_input: String,
+    paid_direct_bypass_input: String,
     group_key_input: String,
     /// The provider list as the window is drawing it right now.
     ///
@@ -98,10 +103,18 @@ pub struct App {
     /// Set instead when there was nowhere to write it and the text went to the
     /// clipboard alone.
     report_clipboard_at: Option<std::time::Instant>,
+    /// Last time running PAID processes were checked for missing proxy env.
+    last_paid_restart_check: Option<std::time::Instant>,
     /// Frames drawn so far, up to the few it takes to call the renderer proven
     /// (`renderer::confirm`).
     frames: u8,
     theme: crate::settings::ThemeMode,
+    paid_system_route: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    paid_linux_direct_net: bool,
+    telemetry_disable_claude: bool,
+    telemetry_disable_vscode: bool,
+    last_icon_dark: Option<bool>,
 }
 
 impl App {
@@ -113,7 +126,7 @@ impl App {
 
         let (up_tx, update_rx) = channel();
         let up_ctx = cc.egui_ctx.clone();
-        update::spawn_watch(up_tx, Box::new(move || up_ctx.request_repaint()));
+        let update_watcher = update::spawn_watch_events(up_tx, Box::new(move || up_ctx.request_repaint()));
 
         // The worker wakes the UI itself: egui sleeps until something asks it to
         // repaint, so an event that only lands in a channel is an event the user
@@ -135,14 +148,20 @@ impl App {
         // saved last silently reverted the other.
         let settings = Settings::load();
         theme::set_preference(&cc.egui_ctx, settings.theme);
+        #[cfg(windows)]
+        let _ = std::thread::Builder::new()
+            .name("web-host-sync".into())
+            .spawn(crate::browser_web::refresh_registered_host);
         Self {
             screen: Screen::Main,
             #[cfg(debug_assertions)]
             store_test: store_test::Activation::from_env(),
-            #[cfg(windows)]
             paid_activation: paid_activation::PaidActivation::new(),
             update: None,
+            update_watcher,
             update_rx,
+            update_status: update::CheckStatus::Checking,
+            last_update_error: None,
             app_update: update_controls::Update::default(),
             #[cfg(windows)]
             startup: windows_controls::Startup::default(),
@@ -158,6 +177,7 @@ impl App {
             main_view: main_view::ViewState::default(),
             own_proxy_input: settings.own_proxy.clone(),
             custom_dns_input: settings.custom_dns.clone(),
+            paid_direct_bypass_input: settings.paid_direct_bypass.clone(),
             // The saved code stays in the field across restarts and updates,
             // where it can be seen and replaced.
             group_key_input: settings.group_key.clone(),
@@ -168,14 +188,23 @@ impl App {
             path_dialog_error: None,
             report_saved: None,
             report_clipboard_at: None,
+            last_paid_restart_check: None,
             frames: 0,
             theme: settings.theme,
+            paid_system_route: settings.paid_system_route,
+            paid_linux_direct_net: settings.paid_linux_direct_net,
+            telemetry_disable_claude: settings.telemetry_disable_claude,
+            telemetry_disable_vscode: settings.telemetry_disable_vscode,
+            last_icon_dark: None,
         }
     }
 
     fn is_busy(&self) -> bool {
         #[cfg(windows)]
-        if self.paid_activation.busy() || self.startup.applying() {
+        if self.startup.applying() || self.main_view.web.busy() {
+            return true;
+        }
+        if self.paid_activation.busy() {
             return true;
         }
         self.busy.is_some()
@@ -202,8 +231,25 @@ impl App {
     }
 
     fn drain_events(&mut self) {
-        while let Ok(rel) = self.update_rx.try_recv() {
-            self.update = rel;
+        while let Ok(ev) = self.update_rx.try_recv() {
+            self.update = ev.release;
+            match &ev.status {
+                update::CheckStatus::Failed(msg) => {
+                    if self.last_update_error.as_deref() != Some(msg.as_str()) {
+                        self.last_update_error = Some(msg.clone());
+                        if self.log.len() >= LOG_LIMIT {
+                            self.log.remove(0);
+                        }
+                        self.log
+                            .push((Level::Warn, format!("Проверка обновлений: {msg}")));
+                    }
+                }
+                update::CheckStatus::UpToDate | update::CheckStatus::Available(_) => {
+                    self.last_update_error = None;
+                }
+                update::CheckStatus::Checking => {}
+            }
+            self.update_status = ev.status;
         }
         while let Ok(signal) = self.gate_rx.try_recv() {
             match signal {
@@ -243,6 +289,14 @@ impl App {
                     if self.custom_dns_input.is_empty() && !status.custom_dns_text.is_empty() {
                         self.custom_dns_input = status.custom_dns_text.clone();
                     }
+                    self.paid_linux_direct_net = status.paid_linux_direct_net;
+                    self.telemetry_disable_claude = status.telemetry_disable_claude;
+                    self.telemetry_disable_vscode = status.telemetry_disable_vscode;
+                    if self.paid_direct_bypass_input.is_empty()
+                        && !status.paid_direct_bypass.is_empty()
+                    {
+                        self.paid_direct_bypass_input = status.paid_direct_bypass.clone();
+                    }
                     // A snapshot that arrives mid-drag must not overwrite the
                     // order under the pointer; the worker's copy is adopted
                     // again as soon as the drag is over.
@@ -253,6 +307,18 @@ impl App {
                 }
                 Event::Busy(what) => self.busy = what,
                 Event::ProxySaved(cap, result) => self.main_view.proxy_saved(cap, result),
+                Event::CustomDnsSaved(result) => self.main_view.custom_dns_saved(result),
+                Event::PaidDirectBypassSaved(result) => {
+                    self.main_view.paid_direct_bypass_saved(result);
+                }
+                Event::PaidRestartNeeded(list) => {
+                    if let Some(status) = &mut self.status {
+                        status.paid_restart_needed = list;
+                    }
+                }
+                Event::PatchLocked { path, label } => {
+                    self.main_view.prompt_force_patch(path, label);
+                }
                 Event::Deactivated => {
                     self.busy = None;
                     self.screen = Screen::Deactivated;
@@ -279,11 +345,21 @@ impl eframe::App for App {
         }
         self.drain_events();
 
+        let dark = ui.visuals().dark_mode;
+        if self.last_icon_dark != Some(dark) {
+            self.last_icon_dark = Some(dark);
+            if let Some(ico) = icon::window_icon_for_theme(dark) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Icon(Some(
+                    std::sync::Arc::new(ico),
+                )));
+            }
+        }
+
         match self.screen {
             Screen::Main => {
                 #[cfg(windows)]
+                self.startup.tick();
                 {
-                    self.startup.tick();
                     self.paid_activation.tick(ui.ctx());
                     for line in self.paid_activation.take_logs() {
                         if self.log.len() >= LOG_LIMIT {
@@ -291,8 +367,29 @@ impl eframe::App for App {
                         }
                         self.log.push((Level::Warn, line));
                     }
+                }
+                #[cfg(windows)]
+                {
                     if self.paid_activation.take_applied() {
+                        self.last_paid_restart_check = None;
+                        self.main_view.web.invalidate();
                         self.worker.send(Cmd::RefreshSystem);
+                    }
+                    let should_poll_restart = crate::paid::enabled()
+                        || self
+                            .status
+                            .as_ref()
+                            .is_some_and(|s| !s.paid_restart_needed.is_empty());
+                    if should_poll_restart {
+                        let due = self.last_paid_restart_check.is_none_or(|at| {
+                            at.elapsed() >= std::time::Duration::from_secs(2)
+                        });
+                        if due {
+                            self.last_paid_restart_check = Some(std::time::Instant::now());
+                            self.worker.send(Cmd::RefreshPaidRestart);
+                        }
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_secs(2));
                     }
                 }
                 #[cfg(debug_assertions)]
@@ -329,6 +426,7 @@ impl eframe::App for App {
 /// it on the next start (see `renderer`). Falling back costs nothing at runtime
 /// and is the difference between "it starts on other PCs" and a support thread.
 pub fn run() -> Result<(), String> {
+    crate::portable_log::init();
     fn options(kind: renderer::Kind) -> eframe::NativeOptions {
         eframe::NativeOptions {
             viewport: {

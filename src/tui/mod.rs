@@ -115,6 +115,9 @@ enum Input {
     Path { text: String, error: Option<String> },
     OwnProxy { text: String },
     CustomDns { text: String },
+    PaidDirectBypass { text: String },
+    #[cfg(unix)]
+    PaidPin { text: String },
     GroupKey { text: String },
 }
 
@@ -127,11 +130,25 @@ enum Row {
     /// The bypass master switch (`ops::bypass_order`).
     Bypass,
     Install(usize),
+    #[cfg(target_os = "linux")]
+    PaidApp(crate::paid::PaidApp),
     /// The fold over «Настройки для опытных».
     Advanced,
     Provider(usize),
     OwnProxyText,
     CustomDnsText,
+    PaidSystemRoute,
+    #[cfg(unix)]
+    PaidLicenseStatus,
+    #[cfg(unix)]
+    PaidConnectPin,
+    #[cfg(unix)]
+    PaidOpenStorefront,
+    #[cfg(target_os = "linux")]
+    PaidLinuxDirectNet,
+    PaidDirectBypassText,
+    TelemetryDisableClaude,
+    TelemetryDisableVscode,
     GroupProxyText,
     GroupProxyOpenRoom,
     GroupProxyCopy,
@@ -274,7 +291,19 @@ impl App {
                 }
                 Event::Status(s) => self.status = Some(*s),
                 Event::Busy(what) => self.busy = what,
-                Event::ProxySaved(_, _) => {}
+                Event::ProxySaved(_, _) | Event::CustomDnsSaved(_) => {}
+                Event::PaidDirectBypassSaved(result) => match result {
+                    Ok(msg) => self.toast(msg),
+                    Err(err) => self.toast(format!("Ошибка: {err}")),
+                },
+                Event::PaidRestartNeeded(list) => {
+                    if let Some(status) = &mut self.status {
+                        status.paid_restart_needed = list;
+                    }
+                }
+                Event::PatchLocked { label, .. } => {
+                    self.toast(format!("{label} запущен — закройте его и повторите патч"));
+                }
                 Event::Deactivated => self.busy = None,
             }
             any = true;
@@ -315,9 +344,14 @@ impl App {
             Input::Path { text: t, .. }
             | Input::OwnProxy { text: t }
             | Input::CustomDns { text: t }
+            | Input::PaidDirectBypass { text: t }
             | Input::GroupKey { text: t },
         ) = &mut self.input
         {
+            t.push_str(text);
+        }
+        #[cfg(unix)]
+        if let Some(Input::PaidPin { text: t }) = &mut self.input {
             t.push_str(text);
         }
     }
@@ -328,7 +362,10 @@ impl App {
             Input::Path { text, .. }
             | Input::OwnProxy { text }
             | Input::CustomDns { text }
+            | Input::PaidDirectBypass { text }
             | Input::GroupKey { text } => text,
+            #[cfg(unix)]
+            Input::PaidPin { text } => text,
         };
         match k.code {
             KeyCode::Esc => self.input = None,
@@ -367,6 +404,16 @@ impl App {
             }
             Some(Input::CustomDns { text }) => {
                 self.worker.send(Cmd::SetCustomDns(text.trim().to_string()))
+            }
+            Some(Input::PaidDirectBypass { text }) => {
+                self.worker.send(Cmd::SetPaidDirectBypass(text.trim().to_string()))
+            }
+            #[cfg(unix)]
+            Some(Input::PaidPin { text }) => {
+                let pin = text.trim().to_string();
+                if !pin.is_empty() {
+                    self.worker.send(Cmd::ConnectPaidPin(pin));
+                }
             }
             Some(Input::GroupKey { text }) => {
                 let key = text.trim().to_string();
@@ -440,6 +487,7 @@ impl App {
             KeyCode::Char('a') => self.act_if_offered(Action::EnableAll),
             KeyCode::Char('r') => self.act_if_offered(Action::Repair),
             KeyCode::Char('v') => self.act_if_offered(Action::Verify),
+            KeyCode::Char('g') => self.act_if_offered(Action::GoogleOne),
             KeyCode::Char('o') if crate::gui::report::ENABLED => self.save_report(),
             KeyCode::Char('x') | KeyCode::Delete => {
                 if let Some(Row::Install(i)) = row {
@@ -511,6 +559,27 @@ impl App {
                 let text = self.install_path(i).unwrap_or_default();
                 self.input = Some(Input::Path { text, error: None });
             }
+            #[cfg(target_os = "linux")]
+            Row::PaidApp(app) => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let active = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.paid_apps.iter().find(|item| item.app == app))
+                    .is_some_and(|item| item.active);
+                if !active && !crate::paid::Device::exists() {
+                    self.input = Some(Input::PaidPin { text: String::new() });
+                    self.toast("Подключите лицензию PAID кодом из 8 цифр (или через Витрину в настройках).");
+                    return;
+                }
+                let install = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| crate::paid_linux_entries::preferred_install_for(app, &s.installs));
+                self.worker.send(Cmd::SetLinuxPaidRoute(app, !active, install));
+            }
             Row::Advanced => self.advanced = !self.advanced,
             Row::Provider(i) => {
                 if self.busy_refusal() {
@@ -564,6 +633,67 @@ impl App {
                     text: self.custom_dns_text(),
                 })
             }
+            Row::PaidSystemRoute => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let on = crate::settings::paid_system_route();
+                self.worker.send(Cmd::SetPaidSystemRoute(!on));
+            }
+            #[cfg(unix)]
+            Row::PaidLicenseStatus => {
+                if self.busy_refusal() {
+                    return;
+                }
+                self.worker.send(Cmd::CheckPaidLicense);
+            }
+            #[cfg(unix)]
+            Row::PaidConnectPin => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let prefill = crate::utils::clipboard_text()
+                    .and_then(|t| crate::paid::normalize_connect_pin(&t).ok())
+                    .unwrap_or_default();
+                self.input = Some(Input::PaidPin { text: prefill });
+            }
+            #[cfg(unix)]
+            Row::PaidOpenStorefront => {
+                if self.busy_refusal() {
+                    return;
+                }
+                self.worker.send(Cmd::OpenPaidStorefront);
+            }
+            #[cfg(target_os = "linux")]
+            Row::PaidLinuxDirectNet => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let on = self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.paid_linux_direct_net);
+                self.worker.send(Cmd::SetPaidLinuxDirectNet(!on));
+            }
+            Row::PaidDirectBypassText => {
+                self.input = Some(Input::PaidDirectBypass {
+                    text: self.paid_direct_bypass_text(),
+                })
+            }
+            Row::TelemetryDisableClaude => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let on = crate::settings::telemetry_disable_claude();
+                self.worker.send(Cmd::SetTelemetryDisableClaude(!on));
+            }
+            Row::TelemetryDisableVscode => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let on = crate::settings::telemetry_disable_vscode();
+                self.worker.send(Cmd::SetTelemetryDisableVscode(!on));
+            }
             Row::Report => self.save_report(),
         }
     }
@@ -600,6 +730,17 @@ impl App {
                     self.toast(format!(
                         "Если браузер не открылся, откройте ссылку вручную: {url}"
                     ));
+                }
+            }
+            Action::GoogleOne => {
+                crate::utils::open_url_as_user(status::GOOGLE_ONE_URL);
+            }
+            Action::FixPaidRestart => self.worker.send(Cmd::FixPaidRestart),
+            Action::SwitchDesktopFromWsl => self.worker.send(Cmd::SwitchDesktopFromWsl),
+            Action::FixWebExtension => {
+                #[cfg(windows)]
+                if let Err(e) = crate::browser_web::repair_native_host() {
+                    self.toast = Some((e, std::time::Instant::now()));
                 }
             }
         }
@@ -658,6 +799,13 @@ impl App {
             .unwrap_or_default()
     }
 
+    fn paid_direct_bypass_text(&self) -> String {
+        self.status
+            .as_ref()
+            .map(|s| s.paid_direct_bypass.clone())
+            .unwrap_or_default()
+    }
+
     /// The window's «Сохранить отчёт». The file is the deliverable - a report
     /// pasted into a chat is a wall of text that arrives truncated - so it goes
     /// to the Desktop, and to the state directory when there is no Desktop to
@@ -697,25 +845,37 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn rows(&self) -> Vec<Row> {
+        let ag_paid = crate::paid::antigravity_enabled();
         let mut rows = Vec::new();
         if let Some(a) = self.facts().and_then(|f| status::headline(&f).action) {
             rows.push(Row::Action(a));
         }
         rows.push(Row::Cap(Cap::ClientPatch));
-        rows.push(Row::Bypass);
+        if !ag_paid {
+            rows.push(Row::Bypass);
+        }
         rows.push(Row::Cap(Cap::Watchdog));
         let installs = self.status.as_ref().map_or(0, |s| s.installs.len());
         rows.extend((0..installs).map(Row::Install));
+        #[cfg(target_os = "linux")]
+        if let Some(s) = self.status.as_ref() {
+            for item in &s.paid_apps {
+                if item.found || item.active {
+                    rows.push(Row::PaidApp(item.app));
+                }
+            }
+        }
         rows.push(Row::Advanced);
         if self.advanced {
-            rows.push(Row::Cap(Cap::Dns));
+            if !ag_paid {
+                rows.push(Row::Cap(Cap::Dns));
+            }
             let providers = self.status.as_ref().map_or(0, |s| s.providers.len());
             rows.extend((0..providers).map(Row::Provider));
             if providers > 0 {
                 rows.push(Row::Cap(Cap::DnsRotation));
             }
             rows.push(Row::CustomDnsText);
-            rows.push(Row::Cap(Cap::LocalProxy));
             rows.push(Row::Cap(Cap::GroupProxy));
             rows.push(Row::GroupProxyText);
             rows.push(Row::GroupProxyOpenRoom);
@@ -723,6 +883,19 @@ impl App {
             rows.push(Row::GroupProxyPaste);
             rows.push(Row::Cap(Cap::OwnProxy));
             rows.push(Row::OwnProxyText);
+            rows.push(Row::PaidSystemRoute);
+            #[cfg(unix)]
+            {
+                rows.push(Row::PaidLicenseStatus);
+                rows.push(Row::PaidConnectPin);
+                rows.push(Row::PaidOpenStorefront);
+                #[cfg(target_os = "linux")]
+                rows.push(Row::PaidLinuxDirectNet);
+            }
+            #[cfg(not(target_os = "macos"))]
+            rows.push(Row::PaidDirectBypassText);
+            rows.push(Row::TelemetryDisableClaude);
+            rows.push(Row::TelemetryDisableVscode);
         }
         if crate::gui::report::ENABLED {
             rows.push(Row::Report);
@@ -752,6 +925,14 @@ impl App {
                 }
                 s
             }
+            #[cfg(target_os = "linux")]
+            Row::PaidApp(app) => {
+                if app.supports_free() {
+                    "Enter/Пробел — переключить маршрут этого приложения между FREE и PAID.".into()
+                } else {
+                    "Enter/Пробел — включить или выключить запуск этого приложения через PAID.".into()
+                }
+            }
             Row::Advanced => "Детали обхода: DNS-серверы, прокси, выходы.".into(),
             Row::Provider(_) => "Пробел — включить или выключить сервер, +/- — выше или ниже в списке.".into(),
             Row::GroupProxyText => "Команда для Telegram и состояние ключа.".into(),
@@ -761,6 +942,28 @@ impl App {
             Row::CustomDnsText => "Enter — задать свой DNS: IPv4, https://… (DoH) или tls://… (DoT) через пробел.".into(),
             Row::OwnProxyText => {
                 "Enter — изменить адрес: логин:пароль@адрес:порт (или адрес:порт без пароля).".into()
+            }
+            Row::PaidSystemRoute => {
+                "Использовать системную таблицу маршрутов для PAID вместо привязки к физическому интерфейсу (split tunneling VPN / Kill Switch).".into()
+            }
+            #[cfg(unix)]
+            Row::PaidLicenseStatus => "Enter — проверить статус и срок действия лицензии PAID.".into(),
+            #[cfg(unix)]
+            Row::PaidConnectPin => "Enter — ввести 8-значный код подключения с основного устройства или Витрины.".into(),
+            #[cfg(unix)]
+            Row::PaidOpenStorefront => "Enter — зарегистрировать устройство и открыть Витрину PAID в браузере.".into(),
+            #[cfg(target_os = "linux")]
+            Row::PaidLinuxDirectNet => {
+                "Запуск Antigravity, Claude Code и Codex CLI без bwrap: SSH, Docker и localhost работают напрямую, через PAID идёт только трафик целевых приложений.".into()
+            }
+            Row::PaidDirectBypassText => {
+                "Enter — задать IP, CIDR или домены (можно с :порт), которые прокси PAID пропускает напрямую.".into()
+            }
+            Row::TelemetryDisableClaude => {
+                "Claude Code и Desktop: безопасное отключение отчётов об ошибках/опросов, хостов телеметрии в PAID, сброс счётчиков/некритичных ID, затирание и блокировка ~/.claude/telemetry. Без гарантий полноты и эффективности — поведение сторонних приложений может меняться.".into()
+            }
+            Row::TelemetryDisableVscode => {
+                "VS Code (Stable и Insiders): отключает телеметрию/опросы/эксперименты в settings.json, краш-репорты в argv.json, политики TelemetryLevel=off и EnableFeedback=0, домены телеметрии в PAID и очищает Crashpad. Обновления и Marketplace сохраняются. Без гарантий полноты и эффективности — поведение сторонних приложений может меняться.".into()
             }
             Row::Report => {
                 "Всё, что нужно, чтобы понять, почему Antigravity отвечает или нет — одним текстом для группы.".into()
@@ -830,6 +1033,37 @@ impl App {
                     Span::styled(tail, Style::new().fg(color)),
                 ]))
             }
+            #[cfg(target_os = "linux")]
+            Row::PaidApp(app) => {
+                let item = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.paid_apps.iter().find(|i| i.app == app));
+                let active = item.is_some_and(|i| i.active);
+                let name = if app == crate::paid::PaidApp::GeminiDesktop {
+                    "Gemini Web"
+                } else {
+                    app.label()
+                };
+                let warning = self.status.as_ref().and_then(|s| {
+                    s.paid_cli_warnings
+                        .iter()
+                        .find(|(a, _)| *a == app)
+                        .map(|(_, w)| w.as_str())
+                });
+                let state = if active {
+                    if let Some(warn) = warning {
+                        State::Partial(warn.to_string())
+                    } else {
+                        State::On
+                    }
+                } else if app.supports_free() {
+                    State::OffNote("маршрут FREE".into())
+                } else {
+                    State::Off
+                };
+                switch_line_tagged("    ", &format!("PAID: {name}"), None, &state, busy, width)
+            }
             Row::Advanced => ListItem::new(Line::styled(
                 format!(
                     "{} Настройки для опытных",
@@ -898,6 +1132,104 @@ impl App {
                     Span::styled(shown, Style::new().fg(Color::Gray)),
                 ]))
             }
+            Row::PaidSystemRoute => {
+                let state = if crate::settings::paid_system_route() {
+                    State::On
+                } else {
+                    State::Off
+                };
+                switch_line_tagged(
+                    "      ",
+                    "Системная маршрутизация для PAID",
+                    cfg!(target_os = "macos").then_some("BETA"),
+                    &state,
+                    busy,
+                    width,
+                )
+            }
+            #[cfg(unix)]
+            Row::PaidLicenseStatus => {
+                let summary = crate::paid::cached_license_summary();
+                let mut spans = vec![Span::raw("      Лицензия PAID")];
+                if cfg!(target_os = "macos") {
+                    spans.push(Span::styled(" [BETA]", Style::new().fg(Color::Yellow)));
+                }
+                spans.push(Span::raw(": "));
+                spans.push(Span::styled(summary, Style::new().fg(Color::Gray)));
+                ListItem::new(Line::from(spans))
+            }
+            #[cfg(unix)]
+            Row::PaidConnectPin => {
+                let mut spans = vec![Span::styled(
+                    "      > Подключить устройство по коду (8 цифр)",
+                    Style::new().fg(Color::Cyan),
+                )];
+                if cfg!(target_os = "macos") {
+                    spans.push(Span::styled(" [BETA]", Style::new().fg(Color::Yellow)));
+                }
+                ListItem::new(Line::from(spans))
+            }
+            #[cfg(unix)]
+            Row::PaidOpenStorefront => ListItem::new(Line::from(vec![Span::styled(
+                "      > Открыть Витрину PAID",
+                Style::new().fg(Color::Cyan),
+            )])),
+            #[cfg(target_os = "linux")]
+            Row::PaidLinuxDirectNet => {
+                let on = self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.paid_linux_direct_net);
+                let state = if on { State::On } else { State::Off };
+                switch_line_tagged(
+                    "      ",
+                    "Прямая сеть для инструментов PAID (без bwrap)",
+                    None,
+                    &state,
+                    busy,
+                    width,
+                )
+            }
+            Row::PaidDirectBypassText => {
+                let text = self.paid_direct_bypass_text();
+                let shown = if text.is_empty() {
+                    "не заданы".to_string()
+                } else {
+                    text
+                };
+                ListItem::new(Line::from(vec![
+                    Span::raw("      Исключения PAID: "),
+                    Span::styled(shown, Style::new().fg(Color::Gray)),
+                ]))
+            }
+            Row::TelemetryDisableClaude => {
+                let state = if crate::settings::telemetry_disable_claude() {
+                    State::On
+                } else {
+                    State::Off
+                };
+                switch_line(
+                    "      ",
+                    "Отключить телеметрию: Claude (Code и Desktop)",
+                    &state,
+                    busy,
+                    width,
+                )
+            }
+            Row::TelemetryDisableVscode => {
+                let state = if crate::settings::telemetry_disable_vscode() {
+                    State::On
+                } else {
+                    State::Off
+                };
+                switch_line(
+                    "      ",
+                    "Отключить телеметрию: VS Code",
+                    &state,
+                    busy,
+                    width,
+                )
+            }
             Row::Report => ListItem::new(Line::from(vec![
                 Span::styled("⎘ ", Style::new().fg(Color::Cyan)),
                 Span::raw("Сохранить отчёт"),
@@ -954,8 +1286,9 @@ impl App {
             None => 3,
         }
         .min(area.height / 3);
+        let vpn_notice = status::vpn_traffic_notice(&self.gate);
         let vpn_h = if facts.as_ref().is_some_and(|f| f.relay_uses_vpn) {
-            wrapped_height(status::VPN_TRAFFIC_NOTICE, area.width)
+            wrapped_height(&vpn_notice, area.width)
         } else {
             0
         };
@@ -976,7 +1309,7 @@ impl App {
         self.draw_card(f, card, headline.as_ref());
         if vpn_h != 0 {
             f.render_widget(
-                Paragraph::new(status::VPN_TRAFFIC_NOTICE)
+                Paragraph::new(vpn_notice.as_ref())
                     .style(Style::new().fg(Color::Yellow))
                     .wrap(Wrap { trim: true }),
                 vpn,
@@ -1095,6 +1428,7 @@ impl App {
             Some(Action::EnableAll) => " · a — включить всё",
             Some(Action::Repair) => " · r — починить",
             Some(Action::Verify) => " · v — пройти верификацию",
+            Some(Action::GoogleOne) => " · g — открыть one.google.com",
             _ => "",
         };
         let report = if crate::gui::report::ENABLED {
@@ -1120,6 +1454,19 @@ impl App {
             Some(Input::CustomDns { text }) => (
                 " Свой DNS ",
                 "IPv4-адреса DNS-серверов через пробел. Сервер участвует в пуле наравне с остальными, ответ сверяется с эталонным. Пустая строка — убрать.",
+                text,
+                None,
+            ),
+            Some(Input::PaidDirectBypass { text }) => (
+                " Исключения PAID (напрямую) ",
+                "IP, CIDR или домены (можно с :порт) через пробел или запятую, например: 203.0.113.10:22 10.20.0.0/16 git.company.local:443. Пустая строка — очистить.",
+                text,
+                None,
+            ),
+            #[cfg(unix)]
+            Some(Input::PaidPin { text }) => (
+                " Код подключения PAID (8 цифр) ",
+                "Введите 8-значный код подключения с основного устройства или из Витрины PAID.",
                 text,
                 None,
             ),
@@ -1192,6 +1539,18 @@ fn switch_line(
     busy: bool,
     width: u16,
 ) -> ListItem<'static> {
+    switch_line_tagged(indent, title, None, state, busy, width)
+}
+
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+fn switch_line_tagged(
+    indent: &str,
+    title: &str,
+    tag: Option<&str>,
+    state: &State,
+    busy: bool,
+    width: u16,
+) -> ListItem<'static> {
     let (badge, color) = match state {
         State::On => ("[вкл ]", Color::Green),
         State::Partial(_) => ("[вкл~]", Color::Yellow),
@@ -1204,8 +1563,13 @@ fn switch_line(
         Span::styled(badge, Style::new().fg(color)),
         Span::raw(format!(" {title}")),
     ];
+    if let Some(tag) = tag {
+        let tag_color = if busy { Color::DarkGray } else { Color::Yellow };
+        spans.push(Span::styled(format!(" [{tag}]"), Style::new().fg(tag_color)));
+    }
     if let Some(note) = state.note() {
-        let used = (indent.chars().count() + 7 + title.chars().count() + 3) as u16;
+        let tag_len = tag.map_or(0, |t| t.chars().count() + 3);
+        let used = (indent.chars().count() + 7 + title.chars().count() + tag_len + 3) as u16;
         let room = width.saturating_sub(used + 2) as usize;
         if room > 8 {
             let note: String = if note.chars().count() > room {

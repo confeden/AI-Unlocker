@@ -4,14 +4,15 @@ use crate::utils::{powershell, powershell_within};
 
 // Finding the ISP-facing interface, and why that is the whole job here.
 //
-// With a full-tunnel VPN up, the NRPT rules resolve to nothing useful: xbox-dns
-// substitutes addresses only for clients it geolocates to a blocked region, and
-// through the tunnel it sees a foreign address and forwards the genuine Google
-// one. The region gate then answers 400 as if the unlocker were not installed.
+// With a full-tunnel VPN up, the NRPT rules resolve to nothing useful: unblock
+// resolvers substitute addresses only for clients they geolocate to a blocked
+// region, and through the tunnel they see a foreign address and forward the
+// genuine Google one. The region gate then answers 400 as if the unlocker were
+// not installed.
 //
 // Routing the resolver addresses back onto the ISP link does not work either,
 // and this is worth remembering rather than rediscovering: AmneziaVPN already
-// holds its own /32 for exactly those addresses. Equal prefix length hands the
+// holds its own /32 for resolver addresses. Equal prefix length hands the
 // decision to RouteMetric + InterfaceMetric, where the tunnel's 5 beats
 // Ethernet's 26; no legal RouteMetric closes that gap, the only other lever -
 // the interface metric - would drag every other route off the VPN with it, and
@@ -19,32 +20,20 @@ use crate::utils::{powershell, powershell_within};
 //
 // What does work is not touching the routing table at all: `dns_client` names
 // the outgoing interface on the socket via IP_UNICAST_IF, which skips the route
-// lookup entirely. Verified against a live tunnel - the same resolver answers
-// 172.217.119.4 (genuine Google) through the tunnel and 87.228.47.204 (proxy)
-// through the ISP link, and a query to an address nothing holds a route for
-// still leaves through the named interface. So this module only has to say
-// which interface that is; `hosts_pin` does the rest.
+// lookup entirely. Verified against a live tunnel - a resolver answers
+// genuine Google through the tunnel and the proxy address through the ISP link,
+// and a query to an address nothing holds a route for still leaves through the
+// named interface. So this module only has to say which interface that is;
+// `hosts_pin` does the rest.
+//
+// The resolver pool now lives in `resolvers`, which holds providers and picks
+// between them per query. This module has one job: naming the interface those
+// queries must leave through.
 
-// The resolver addresses used to live here as a single xbox-dns.ru pair. They
-// now live in `resolvers`, which holds several providers and picks between them
-// per query - a hardcoded pair cannot notice that a provider stopped
-// substituting a name, which is exactly how the tool broke. This module is back
-// to its one job: naming the interface those queries must leave through.
-
-/// Prefixes an earlier build pinned to the physical adapter. They are harmless
-/// but pointless, and the persistent ones outlive the tool, so cleanup drops
-/// them. Remove this once no installed build can still have written them.
-const LEGACY_PINNED_PREFIXES: &[&str] = &[
-    "111.88.96.50/32",
-    "111.88.96.51/32",
-    "2a00:ab00:1233:26::50/128",
-    "2a00:ab00:1233:26::51/128",
-];
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Egress {
     pub if_index: u32,
-    /// True when some non-physical adapter also holds a default route - i.e. a
+    /// True when some non-ISP adapter also holds a default route - i.e. a
     /// tunnel is up and the NRPT path alone cannot work.
     pub vpn_active: bool,
 }
@@ -78,22 +67,31 @@ pub fn detect() -> Option<Egress> {
     })
 }
 
-/// The default route that belongs to real hardware. `Get-NetAdapter -Physical`
-/// drops WireGuard/TAP tunnels and the Hyper-V/VMware virtual switches in one
-/// go, and requiring a real next hop drops host-only adapters, which carry a
-/// gateway address but no default route.
+/// The default route that belongs to the ISP-facing host interface: physical
+/// NICs plus external virtual switches / host bridges (Hyper-V `vEthernet`,
+/// Windows Network Bridge, NIC Teaming), excluding VPN/tunnel adapters.
+///
+/// Requiring a real next hop (`0.0.0.0/0` with `NextHop -ne '0.0.0.0'`) drops
+/// host-only, Internal/Private/Default Hyper-V switches, and WSL/Docker
+/// adapters, which have no host default route.
 #[cfg(target_os = "windows")]
 pub fn detect() -> Option<Egress> {
     const SCRIPT: &str = "\
-$phys=@(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | \
-  Where-Object {$_.Status -eq 'Up'} | ForEach-Object {$_.ifIndex}); \
+$vpnRx='Wintun|WireGuard|Amnezia|Happ|OpenVPN|TAP-Windows|Tailscale|ZeroTier|Proton|NordLynx|Mullvad|Surfshark|ExpressVPN|Windscribe|WARP|tun2proxy|sing-box|\\bVPN\\b'; \
+$all=@(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up'}); \
+$vpn_if=@($all | Where-Object {$_.InterfaceType -in 23,131 -or \"$($_.Name) $($_.InterfaceDescription)\" -match $vpnRx} | ForEach-Object {$_.ifIndex}); \
+$phys=@(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up' -and $vpn_if -notcontains $_.ifIndex} | ForEach-Object {$_.ifIndex}); \
+$bridges=@($all | Where-Object {$_.Virtual -and $_.InterfaceType -eq 6 -and $vpn_if -notcontains $_.ifIndex -and $_.InterfaceDescription -match 'Hyper-V Virtual Ethernet|Network Adapter Multiplexor|MAC Bridge'} | ForEach-Object {$_.ifIndex}); \
+$isp=@($phys + $bridges | Select-Object -Unique); \
 $def=@(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore -ErrorAction SilentlyContinue); \
-$mine=@($def | Where-Object {$phys -contains $_.ifIndex -and $_.NextHop -ne '0.0.0.0'}); \
+$split=@(Get-NetRoute -DestinationPrefix '0.0.0.0/1','128.0.0.0/1' -PolicyStore ActiveStore -ErrorAction SilentlyContinue | \
+  Where-Object {$isp -notcontains $_.ifIndex}); \
+$mine=@($def | Where-Object {$isp -contains $_.ifIndex -and $_.NextHop -ne '0.0.0.0'}); \
 if ($mine.Count -eq 0) { 'none' } else { \
   $best=$mine | Sort-Object {[int]$_.RouteMetric + \
     [int](Get-NetIPInterface -InterfaceIndex $_.ifIndex -AddressFamily IPv4 \
       -ErrorAction SilentlyContinue).InterfaceMetric} | Select-Object -First 1; \
-  $vpn=@($def | Where-Object {$phys -notcontains $_.ifIndex}).Count -gt 0; \
+  $vpn=(@($def | Where-Object {$isp -notcontains $_.ifIndex}).Count -gt 0) -or ($split.Count -gt 0); \
   '{0}|{1}|{2}' -f $best.ifIndex,$best.NextHop,$vpn }";
 
     let out = powershell(SCRIPT)?;
@@ -200,12 +198,20 @@ pub fn read() -> Reading {
          $rid=@(Get-Process -Name '{relay}' -ErrorAction SilentlyContinue | \
            ForEach-Object {{$_.Id}}); \
          if ($ids.Count -eq 0 -and $rid.Count -eq 0) {{ 'none' }} else {{ \
-           $phys=@(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | \
-             Where-Object {{$_.Status -eq 'Up'}} | ForEach-Object {{$_.ifIndex}}); \
-           $vpn=@(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | \
-             Where-Object {{$_.Status -eq 'Up' -and ($_.InterfaceType -in 23,131 -or \
-               \"$($_.Name) $($_.InterfaceDescription)\" -match 'Wintun|WireGuard|Amnezia|Happ|OpenVPN|TAP-Windows|Tailscale|tun2proxy|sing-box|\\bVPN\\b')}} | \
+           $vpnRx='Wintun|WireGuard|Amnezia|Happ|OpenVPN|TAP-Windows|Tailscale|ZeroTier|Proton|NordLynx|Mullvad|Surfshark|ExpressVPN|Windscribe|WARP|tun2proxy|sing-box|\\bVPN\\b'; \
+           $all=@(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | \
+             Where-Object {{$_.Status -eq 'Up'}}); \
+           $vpn=@($all | \
+             Where-Object {{$_.InterfaceType -in 23,131 -or \
+               \"$($_.Name) $($_.InterfaceDescription)\" -match $vpnRx}} | \
              ForEach-Object {{$_.ifIndex}}); \
+           $phys=@(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | \
+             Where-Object {{$_.Status -eq 'Up' -and $vpn -notcontains $_.ifIndex}} | ForEach-Object {{$_.ifIndex}}); \
+           $bridges=@($all | \
+             Where-Object {{$_.Virtual -and $_.InterfaceType -eq 6 -and $vpn -notcontains $_.ifIndex -and \
+               $_.InterfaceDescription -match 'Hyper-V Virtual Ethernet|Network Adapter Multiplexor|MAC Bridge'}} | \
+             ForEach-Object {{$_.ifIndex}}); \
+           $isp=@($phys + $bridges | Select-Object -Unique); \
            $ix=@{{}}; \
            foreach ($a in @(Get-NetIPAddress -ErrorAction SilentlyContinue)) {{ \
              $ix[($a.IPAddress -split '%')[0]]=$a.InterfaceIndex }}; \
@@ -223,7 +229,7 @@ pub fn read() -> Reading {
              if ([System.Net.IPAddress]::IsLoopback($local[0])) {{ continue }}; \
              $i=$ix[$local[0]]; \
              if ($null -eq $i) {{ continue }}; \
-             $hw = $phys -contains $i; \
+             $hw = $isp -contains $i; \
              if ($mine) {{ if ($hw) {{ $p++ }} else {{ $t++ }} }} \
              else {{ if ($vpn -contains $i) {{ $rt++ }} elseif ($hw) {{ $rp++ }} }} }}; \
            '{{0}}|{{1}}|{{2}}|{{3}}|{{4}}' -f $p,$t,$l,$rp,$rt }}",
@@ -347,48 +353,6 @@ pub fn vpn_verdict(egress: Option<&Egress>) -> (bool, ClientEgress) {
     }
     let client = client_egress();
     (client == ClientEgress::Tunnel, client)
-}
-
-/// Drops the host routes an earlier build pinned. Deleted per interface rather
-/// than by prefix alone, so a route stranded on an adapter the machine no longer
-/// uses goes too; netsh cleans up whatever the cmdlet could not.
-pub fn remove_legacy_routes_checked() -> Result<(), String> {
-    let list = LEGACY_PINNED_PREFIXES.iter().map(|p| format!("'{p}'")).collect::<Vec<_>>().join(",");
-    let script = format!(
-        "$ErrorActionPreference='Stop'; \
-         foreach ($store in @('ActiveStore','PersistentStore')) {{ \
-           Get-NetRoute -PolicyStore $store | Where-Object {{$_.DestinationPrefix -in @({list})}} | \
-             Remove-NetRoute -Confirm:$false \
-         }}"
-    );
-    let out = powershell(&script).ok_or("legacy route removal timed out")?;
-    if out.status.success() { Ok(()) } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub fn remove_legacy_routes() {
-    let list = LEGACY_PINNED_PREFIXES
-        .iter()
-        .map(|p| format!("'{}'", p))
-        .collect::<Vec<_>>()
-        .join(",");
-    let cmd = format!(
-        "foreach ($d in @({})) {{ \
-           $fam=$(if ($d -like '*:*') {{'ipv6'}} else {{'ipv4'}}); \
-           foreach ($s in @('ActiveStore','PersistentStore')) {{ \
-             $st=$(if ($s -eq 'ActiveStore') {{'active'}} else {{'persistent'}}); \
-             foreach ($r in @(Get-NetRoute -DestinationPrefix $d -PolicyStore $s \
-                 -ErrorAction SilentlyContinue)) {{ \
-               Remove-NetRoute -DestinationPrefix $d -InterfaceIndex $r.ifIndex \
-                 -PolicyStore $s -Confirm:$false -ErrorAction SilentlyContinue; \
-               if (@(Get-NetRoute -DestinationPrefix $d -PolicyStore $s -ErrorAction SilentlyContinue | \
-                   Where-Object {{$_.ifIndex -eq $r.ifIndex}}).Count -gt 0) {{ \
-                 netsh interface $fam delete route prefix=$d interface=$($r.ifIndex) store=$st | Out-Null }} }} }} }}",
-        list
-    );
-    powershell(&cmd);
 }
 
 #[cfg(test)]

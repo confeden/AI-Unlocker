@@ -204,6 +204,13 @@ pub struct Status {
     pub vpn: Option<VpnSeen>,
     pub own_proxy_text: String,
     pub custom_dns_text: String,
+    #[allow(dead_code)]
+    pub paid_linux_direct_net: bool,
+    pub paid_direct_bypass: String,
+    pub telemetry_disable_claude: bool,
+    pub claude_telemetry_offer: bool,
+    pub telemetry_disable_vscode: bool,
+    pub vscode_telemetry_offer: bool,
     pub relay_outdated: bool,
     /// Whether the relay task is registered *and* running. The raw fact, kept
     /// beside the `dns` row that already folds it into a verdict: the gate strip
@@ -216,6 +223,9 @@ pub struct Status {
     pub rules: bool,
     pub providers: Vec<ProviderRow>,
     pub paid_apps: Vec<crate::paid::PaidAppStatus>,
+    pub paid_cli_warnings: Vec<(crate::paid::PaidApp, String)>,
+    pub paid_restart_needed: Vec<String>,
+    pub desktop_wsl_distro: Option<String>,
     /// Where **our own** service's connections leave. `None` when there was
     /// nothing to read, or no tunnel to read it against.
     ///
@@ -285,6 +295,10 @@ pub enum Event {
     /// dims the switches in between so a second click cannot queue a race.
     Busy(Option<String>),
     ProxySaved(Cap, Result<(), String>),
+    CustomDnsSaved(Result<String, String>),
+    PaidDirectBypassSaved(Result<String, String>),
+    PaidRestartNeeded(Vec<String>),
+    PatchLocked { path: PathBuf, label: String },
     Deactivated,
 }
 
@@ -292,6 +306,33 @@ pub enum Event {
 pub enum Cmd {
     /// Persist the user's UI theme preference.
     SetTheme(crate::settings::ThemeMode),
+    /// Persist whether PAID gateway connections skip IP_UNICAST_IF pinning.
+    SetPaidSystemRoute(bool),
+    /// Persist whether Linux PAID apps launch without `bwrap --unshare-net`.
+    #[allow(dead_code)]
+    SetPaidLinuxDirectNet(bool),
+    /// Validate and persist direct-bypass destinations for the PAID proxy.
+    SetPaidDirectBypass(String),
+    /// Toggle safe telemetry disabling for Claude (Code and Desktop).
+    SetTelemetryDisableClaude(bool),
+    /// Dismiss the one-time Overview offer to disable telemetry for a newly installed Claude.
+    DismissTelemetryOfferClaude,
+    /// Background completion of `telemetry::sync_claude_async`.
+    TelemetrySynced {
+        enabled: bool,
+        report: crate::telemetry::ClaudeSyncReport,
+        explicit: bool,
+    },
+    /// Toggle safe telemetry disabling for VS Code (Stable & Insiders).
+    SetTelemetryDisableVscode(bool),
+    /// Dismiss the one-time Overview offer to disable telemetry for a newly installed VS Code.
+    DismissTelemetryOfferVscode,
+    /// Background completion of `telemetry::sync_vscode_async`.
+    VscodeTelemetrySynced {
+        enabled: bool,
+        report: crate::telemetry::VscodeSyncReport,
+        explicit: bool,
+    },
     /// Ask the system again where the client's traffic leaves.
     ///
     /// Its own command because it is the one measurement that goes stale on its
@@ -318,11 +359,34 @@ pub enum Cmd {
     DeepRefresh,
     /// Re-read system state cheaply without re-scanning full Language Server binaries.
     RefreshSystem,
+    /// Re-read running PAID processes to check whether any still need restart.
+    RefreshPaidRestart,
+    /// Repair Antigravity PAID configuration and restart stale Antigravity windows.
+    FixPaidRestart,
+    /// Switch Antigravity 2.0 Desktop from WSL backend back to Windows and relaunch it.
+    SwitchDesktopFromWsl,
+    #[cfg(target_os = "linux")]
+    SetLinuxPaidRoute(crate::paid::PaidApp, bool, Option<PathBuf>),
+    #[cfg(target_os = "linux")]
+    SetAllLinuxPaidRoutes(bool),
+    #[cfg(unix)]
+    ConnectPaidPin(String),
+    #[cfg(unix)]
+    CheckPaidLicense,
+    #[cfg(unix)]
+    OpenPaidStorefront,
+    #[cfg(windows)]
+    ScanWsl,
     Set(Cap, bool),
     AddPath(PathBuf),
+    #[allow(dead_code)]
     ForgetPath(PathBuf),
     /// The «Пропатчить» button of one install row.
     PatchInstall(PathBuf),
+    /// Force-close processes holding an install's binaries and then patch it.
+    ForcePatchInstall(PathBuf),
+    /// The «Отменить патч» hover button of one install row.
+    UnpatchInstall(PathBuf),
     SetOwnProxy { text: String, enable: bool },
     SetCustomDns(String),
     SetGroupKey { text: String, enable: bool },
@@ -438,7 +502,9 @@ enum Scan {
 
 impl Ctx {
     fn log(&self, level: Level, msg: impl Into<String>) {
-        let _ = self.events.send(Event::Log(level, msg.into()));
+        let msg = msg.into();
+        crate::portable_log::write("ops", &msg);
+        let _ = self.events.send(Event::Log(level, msg));
         (self.wake)();
     }
     fn busy(&self, what: Option<&str>) {
@@ -473,14 +539,46 @@ fn run_worker(
     };
 
     settle_decline(&mut ctx);
-    startup_housekeeping(&mut ctx);
-
     push_status(&mut ctx, Scan::Deep);
-    if auto_patch_found(&mut ctx) {
-        push_status(&mut ctx, Scan::Deep);
-    } else {
-        push_status(&mut ctx, Scan::System);
+    ctx.busy(None);
+
+    let claude_installed = ctx
+        .last
+        .as_ref()
+        .is_some_and(|s| claude_is_installed(&s.paid_apps));
+    let vscode_installed = ctx
+        .last
+        .as_ref()
+        .is_some_and(|s| vscode_is_installed(&s.paid_apps));
+    let settled_claude = settle_telemetry_defaults_for(&mut ctx.settings, claude_installed);
+    let settled_vscode = settle_vscode_telemetry_defaults_for(&mut ctx.settings, vscode_installed);
+    if settled_claude || settled_vscode {
+        ctx.settings.save();
+        push_status(&mut ctx, Scan::Settings);
     }
+    if ctx.settings.telemetry_disable_claude {
+        let back = own.clone();
+        crate::telemetry::sync_claude_async(true, move |enabled, report| {
+            let _ = back.send(Cmd::TelemetrySynced {
+                enabled,
+                report,
+                explicit: false,
+            });
+        });
+    }
+    if ctx.settings.telemetry_disable_vscode {
+        let back = own.clone();
+        crate::telemetry::sync_vscode_async(true, move |enabled, report| {
+            let _ = back.send(Cmd::VscodeTelemetrySynced {
+                enabled,
+                report,
+                explicit: false,
+            });
+        });
+    }
+
+    let housekeeping_changed = startup_housekeeping(&mut ctx);
+    finish_startup_auto_patch(&mut ctx, housekeeping_changed);
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -489,6 +587,146 @@ fn run_worker(
                 if ctx.settings.theme != mode {
                     ctx.settings.theme = mode;
                     ctx.settings.save();
+                }
+            }
+            Cmd::SetPaidSystemRoute(on) => {
+                if ctx.settings.paid_system_route != on {
+                    ctx.settings.paid_system_route = on;
+                    ctx.settings.save();
+                    crate::paid::clear_system_fallback_latch();
+                    push_status(&mut ctx, Scan::Settings);
+                }
+            }
+            Cmd::SetPaidLinuxDirectNet(on) => {
+                if ctx.settings.paid_linux_direct_net != on {
+                    ctx.settings.paid_linux_direct_net = on;
+                    ctx.settings.save();
+                    let label = if on {
+                        "Linux PAID: включён прямой доступ для инструментов (без bwrap)"
+                    } else {
+                        "Linux PAID: включена строгая песочница (bwrap)"
+                    };
+                    ctx.log(Level::Info, label);
+                    push_status(&mut ctx, Scan::Settings);
+                }
+            }
+            Cmd::SetPaidDirectBypass(text) => {
+                let result = match crate::paid_bypass::normalize(&text) {
+                    Ok(normalized) => {
+                        ctx.settings.paid_direct_bypass = normalized.clone();
+                        ctx.settings.save();
+                        push_status(&mut ctx, Scan::Settings);
+                        Ok(if normalized.is_empty() {
+                            "Список исключений очищен".to_string()
+                        } else {
+                            "Сохранено".to_string()
+                        })
+                    }
+                    Err(err) => Err(err),
+                };
+                let _ = ctx.events.send(Event::PaidDirectBypassSaved(result));
+                (ctx.wake)();
+            }
+            Cmd::SetTelemetryDisableClaude(on) => {
+                let changed = ctx.settings.telemetry_disable_claude != on
+                    || ctx.settings.telemetry_claude_init
+                        != crate::settings::TelemetryInit::Settled;
+                if changed {
+                    ctx.settings.telemetry_disable_claude = on;
+                    ctx.settings.telemetry_claude_init =
+                        crate::settings::TelemetryInit::Settled;
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                    let back = own.clone();
+                    crate::telemetry::sync_claude_async(on, move |enabled, report| {
+                        let _ = back.send(Cmd::TelemetrySynced {
+                            enabled,
+                            report,
+                            explicit: true,
+                        });
+                    });
+                }
+            }
+            Cmd::DismissTelemetryOfferClaude => {
+                if ctx.settings.telemetry_claude_init
+                    != crate::settings::TelemetryInit::Settled
+                {
+                    ctx.settings.telemetry_claude_init =
+                        crate::settings::TelemetryInit::Settled;
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                }
+            }
+            Cmd::TelemetrySynced {
+                enabled,
+                report,
+                explicit,
+            } => {
+                if let Some(summary) = report.summary(enabled) {
+                    ctx.log(Level::Ok, summary);
+                } else if explicit {
+                    ctx.log(
+                        Level::Info,
+                        if enabled {
+                            "Отключение телеметрии Claude включено"
+                        } else {
+                            "Отключение телеметрии Claude выключено"
+                        },
+                    );
+                }
+                for warning in report.warnings {
+                    ctx.log(Level::Warn, format!("Телеметрия Claude: {warning}"));
+                }
+            }
+            Cmd::SetTelemetryDisableVscode(on) => {
+                let changed = ctx.settings.telemetry_disable_vscode != on
+                    || ctx.settings.telemetry_vscode_init
+                        != crate::settings::TelemetryInit::Settled;
+                if changed {
+                    ctx.settings.telemetry_disable_vscode = on;
+                    ctx.settings.telemetry_vscode_init =
+                        crate::settings::TelemetryInit::Settled;
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                    let back = own.clone();
+                    crate::telemetry::sync_vscode_async(on, move |enabled, report| {
+                        let _ = back.send(Cmd::VscodeTelemetrySynced {
+                            enabled,
+                            report,
+                            explicit: true,
+                        });
+                    });
+                }
+            }
+            Cmd::DismissTelemetryOfferVscode => {
+                if ctx.settings.telemetry_vscode_init
+                    != crate::settings::TelemetryInit::Settled
+                {
+                    ctx.settings.telemetry_vscode_init =
+                        crate::settings::TelemetryInit::Settled;
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                }
+            }
+            Cmd::VscodeTelemetrySynced {
+                enabled,
+                report,
+                explicit,
+            } => {
+                if let Some(summary) = report.summary(enabled) {
+                    ctx.log(Level::Ok, summary);
+                } else if explicit {
+                    ctx.log(
+                        Level::Info,
+                        if enabled {
+                            "Отключение телеметрии VS Code включено"
+                        } else {
+                            "Отключение телеметрии VS Code выключено"
+                        },
+                    );
+                }
+                for warning in report.warnings {
+                    ctx.log(Level::Warn, format!("Телеметрия VS Code: {warning}"));
                 }
             }
             // Off the queue, not on it. The measurement drives PowerShell and
@@ -549,11 +787,98 @@ fn run_worker(
             Cmd::RefreshSystem => {
                 push_status(&mut ctx, Scan::System);
             }
+            Cmd::RefreshPaidRestart => {
+                #[cfg(windows)]
+                let list = crate::paid_windows::paid_apps_needing_restart()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                #[cfg(not(windows))]
+                let list = Vec::new();
+                let _ = ctx.events.send(Event::PaidRestartNeeded(list));
+                (ctx.wake)();
+            }
+            Cmd::FixPaidRestart => {
+                ctx.busy(Some("Чиню и перезапускаю Antigravity"));
+                #[cfg(windows)]
+                match crate::paid_windows::restart_paid_antigravity_for_user() {
+                    Ok((restarted, remaining)) => {
+                        if !restarted.is_empty() {
+                            ctx.log(
+                                Level::Ok,
+                                format!("Перезапущено для PAID: {}", restarted.join(", ")),
+                            );
+                        } else if remaining.is_empty() {
+                            ctx.log(
+                                Level::Ok,
+                                "Параметры PAID проверены и синхронизированы.",
+                            );
+                        }
+                        if !remaining.is_empty() {
+                            let has_cli = remaining.iter().any(|name| {
+                                matches!(
+                                    name.as_str(),
+                                    "Antigravity CLI" | "Claude Code" | "Codex CLI"
+                                )
+                            });
+                            let suffix = if has_cli {
+                                " (для CLI полностью закройте все окна терминала и откройте заново)"
+                            } else {
+                                ""
+                            };
+                            ctx.log(
+                                Level::Warn,
+                                format!(
+                                    "Перезапустите вручную для PAID: {}{suffix}",
+                                    remaining.join(", ")
+                                ),
+                            );
+                        }
+                        let _ = ctx.events.send(Event::PaidRestartNeeded(remaining));
+                    }
+                    Err(error) => ctx.log(Level::Err, format!("Не удалось починить PAID: {error}")),
+                }
+                push_status(&mut ctx, Scan::System);
+                ctx.busy(None);
+            }
+            Cmd::SwitchDesktopFromWsl => {
+                ctx.busy(Some("Переключаю Antigravity на Windows"));
+                #[cfg(windows)]
+                match crate::paid_windows::switch_antigravity_desktop_to_windows() {
+                    Ok(Some(distro)) => ctx.log(
+                        Level::Ok,
+                        format!(
+                            "Antigravity переключён с WSL ({distro}) на Windows и перезапущен."
+                        ),
+                    ),
+                    Ok(None) => ctx.log(
+                        Level::Ok,
+                        "WSL-режим Antigravity отключён, приложение перезапущено на Windows.",
+                    ),
+                    Err(error) => ctx.log(
+                        Level::Err,
+                        format!("Не удалось переключить Antigravity на Windows: {error}"),
+                    ),
+                }
+                push_status(&mut ctx, Scan::Settings);
+                ctx.busy(None);
+            }
             Cmd::Set(cap, on) => {
                 ctx.busy(Some(cap.title()));
+                let relay_before = ctx.dns_probe.1;
+                let lp_before = ctx.settings.local_proxy;
                 apply(&mut ctx, cap, on);
                 ctx.settings.save();
-                push_status(&mut ctx, scan_after(cap));
+                let scan = if cap == Cap::GroupProxy
+                    && (ctx.settings.local_proxy != lp_before
+                        || (!relay_before && on)
+                        || (!ctx.settings.dns && !on))
+                {
+                    Scan::System
+                } else {
+                    scan_after(cap)
+                };
+                push_status(&mut ctx, scan);
                 // Turning auto-patch on is asking for Antigravity to be patched;
                 // waiting for the watchdog's next poll would show the switch on
                 // and the install still grey.
@@ -583,11 +908,41 @@ fn run_worker(
                 ctx.busy(None);
             }
             Cmd::PatchInstall(p) => {
-                ctx.busy(Some("Патч"));
                 let label = crate::install_label(&p);
-                if !patch_found(&mut ctx, vec![(label, p)]) {
+                if has_locked_binary(&p) {
+                    let _ = ctx.events.send(Event::PatchLocked {
+                        path: p,
+                        label: label.to_string(),
+                    });
+                    (ctx.wake)();
+                    continue;
+                }
+                ctx.busy(Some("Патч"));
+                let wrote = patch_found(&mut ctx, vec![(label, p.clone())], true);
+                if !wrote && has_locked_binary(&p) {
+                    let _ = ctx.events.send(Event::PatchLocked {
+                        path: p,
+                        label: label.to_string(),
+                    });
+                } else if !wrote {
                     ctx.log(Level::Warn, format!("{}: патч не записан, см. выше", label));
                 }
+                push_status(&mut ctx, Scan::Deep);
+                ctx.busy(None);
+            }
+            Cmd::ForcePatchInstall(p) => {
+                ctx.busy(Some("Патч"));
+                let label = crate::install_label(&p);
+                force_close_install(&p);
+                if !patch_found(&mut ctx, vec![(label, p)], true) {
+                    ctx.log(Level::Warn, format!("{}: патч не записан, см. выше", label));
+                }
+                push_status(&mut ctx, Scan::Deep);
+                ctx.busy(None);
+            }
+            Cmd::UnpatchInstall(p) => {
+                ctx.busy(Some("Снятие патча"));
+                unpatch_single_install(&mut ctx, &p);
                 push_status(&mut ctx, Scan::Deep);
                 ctx.busy(None);
             }
@@ -607,15 +962,28 @@ fn run_worker(
                 ctx.busy(None);
             }
             Cmd::SetCustomDns(text) => {
-                set_custom_dns(&mut ctx, &text);
-                ctx.settings.save();
-                push_status(&mut ctx, Scan::Settings);
+                let result = set_custom_dns(&mut ctx, &text);
+                if result.is_ok() {
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                }
+                let _ = ctx.events.send(Event::CustomDnsSaved(result));
+                (ctx.wake)();
             }
             Cmd::SetGroupKey { text, enable } => {
                 ctx.busy(Some("Проверка ключа"));
+                let relay_before = ctx.dns_probe.1;
+                let lp_before = ctx.settings.local_proxy;
                 let result = set_group_key(&mut ctx, &text, enable);
                 if result.is_ok() {
-                    push_status(&mut ctx, scan_after(Cap::GroupProxy));
+                    let scan = if ctx.settings.local_proxy != lp_before
+                        || (!relay_before && ctx.settings.group_proxy_wanted())
+                    {
+                        Scan::System
+                    } else {
+                        scan_after(Cap::GroupProxy)
+                    };
+                    push_status(&mut ctx, scan);
                 }
                 proxy_saved(&ctx, Cap::GroupProxy, result);
                 ctx.busy(None);
@@ -624,6 +992,210 @@ fn run_worker(
                 ctx.busy(Some("Включаю"));
                 enable_all(&mut ctx);
                 ctx.settings.save();
+                push_status(&mut ctx, Scan::Deep);
+                ctx.busy(None);
+            }
+            #[cfg(target_os = "linux")]
+            Cmd::SetLinuxPaidRoute(app, paid, install) => {
+                ctx.busy(Some("Меняю маршрут приложения"));
+                if paid && app != crate::paid::PaidApp::GeminiDesktop {
+                    if let Err(error) = crate::paid::require_paid() {
+                        let message = format!("{}: {error}", app.label());
+                        ctx.log(Level::Err, &message);
+                        push_status(&mut ctx, Scan::System);
+                        ctx.busy(None);
+                        continue;
+                    }
+                }
+                match crate::paid_linux_entries::set(app, install.as_deref(), paid) {
+                    Ok(()) => {
+                        if paid {
+                            if let Some(warn) =
+                                crate::paid_linux_entries::path_shadow_warning(app, install.as_deref())
+                            {
+                                ctx.log(Level::Warn, format!("{}: {warn}", app.label()));
+                            } else {
+                                ctx.log(
+                                    Level::Ok,
+                                    format!("{}: PAID со следующего запуска.", app.label()),
+                                );
+                            }
+                        } else {
+                            let mode = if app.supports_free() {
+                                "FREE"
+                            } else {
+                                "PAID отключён"
+                            };
+                            ctx.log(
+                                Level::Ok,
+                                format!("{}: {mode} со следующего запуска.", app.label()),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("{}: {error}", app.label());
+                        ctx.log(Level::Err, &message);
+                    }
+                }
+                push_status(&mut ctx, Scan::System);
+                ctx.busy(None);
+            }
+            #[cfg(target_os = "linux")]
+            Cmd::SetAllLinuxPaidRoutes(paid) => {
+                ctx.busy(Some(if paid { "Включаю PAID" } else { "Отключаю PAID" }));
+                if paid {
+                    if let Err(error) = crate::paid::require_paid() {
+                        ctx.log(Level::Err, format!("PAID: {error}"));
+                        push_status(&mut ctx, Scan::System);
+                        ctx.busy(None);
+                        continue;
+                    }
+                }
+                let installs = collect_install_rows_fast();
+                let statuses = crate::paid_linux_entries::statuses(&installs);
+                if paid {
+                    let targets: Vec<_> = statuses
+                        .iter()
+                        .filter(|s| s.found && s.app.include_in_bulk() && !s.active)
+                        .collect();
+                    if targets.is_empty() && !statuses.iter().any(|s| s.active) {
+                        ctx.log(
+                            Level::Warn,
+                            "Приложения для общей активации PAID не найдены.",
+                        );
+                    }
+                    for s in targets {
+                        let install =
+                            crate::paid_linux_entries::preferred_install_for(s.app, &installs);
+                        match crate::paid_linux_entries::set(s.app, install.as_deref(), true) {
+                            Ok(()) => {
+                                if let Some(warn) = crate::paid_linux_entries::path_shadow_warning(
+                                    s.app,
+                                    install.as_deref(),
+                                ) {
+                                    ctx.log(Level::Warn, format!("{}: {warn}", s.app.label()));
+                                } else {
+                                    ctx.log(
+                                        Level::Ok,
+                                        format!("{}: PAID со следующего запуска.", s.app.label()),
+                                    );
+                                }
+                            }
+                            Err(error) => ctx.log(
+                                Level::Err,
+                                format!("{}: {error}", s.app.label()),
+                            ),
+                        }
+                    }
+                } else {
+                    for s in statuses.iter().filter(|s| s.active) {
+                        let install =
+                            crate::paid_linux_entries::preferred_install_for(s.app, &installs);
+                        match crate::paid_linux_entries::set(s.app, install.as_deref(), false) {
+                            Ok(()) => {
+                                let mode = if s.app.supports_free() {
+                                    "FREE"
+                                } else {
+                                    "PAID отключён"
+                                };
+                                ctx.log(
+                                    Level::Ok,
+                                    format!("{}: {mode} со следующего запуска.", s.app.label()),
+                                );
+                            }
+                            Err(error) => ctx.log(
+                                Level::Err,
+                                format!("{}: {error}", s.app.label()),
+                            ),
+                        }
+                    }
+                }
+                push_status(&mut ctx, Scan::System);
+                ctx.busy(None);
+            }
+            #[cfg(unix)]
+            Cmd::ConnectPaidPin(raw_pin) => {
+                ctx.busy(Some("Подключение к лицензии PAID"));
+                let res = (|| -> Result<(), String> {
+                    let pin = crate::paid::normalize_connect_pin(&raw_pin)?;
+                    let device = load_or_rotate_paid_device()?;
+                    let license = device.connect_with_pin(&pin).map_err(String::from)?;
+                    if let Err(error) = crate::paid::save_license_cache(&crate::paid::LicenseCache {
+                        device_code: device.code,
+                        checked_at: crate::gate::now_unix(),
+                        eligible: license.eligible,
+                        started: license.started,
+                        expires_at: license.expires_at,
+                        reason: license.reason,
+                        device_usage: license.device_usage,
+                    }) {
+                        ctx.log(Level::Warn, format!("Не удалось сохранить статус PAID: {error}"));
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        ctx.log(Level::Ok, "Устройство подключено к лицензии PAID.");
+                        push_status(&mut ctx, Scan::Settings);
+                    }
+                    Err(error) => ctx.log(Level::Err, format!("PAID: {error}")),
+                }
+                ctx.busy(None);
+            }
+            #[cfg(unix)]
+            Cmd::CheckPaidLicense => {
+                ctx.busy(Some("Проверка лицензии PAID"));
+                match crate::paid::require_paid() {
+                    Ok(()) => ctx.log(
+                        Level::Ok,
+                        format!(
+                            "Лицензия PAID: {}.",
+                            crate::paid::cached_license_summary()
+                        ),
+                    ),
+                    Err(error) => ctx.log(Level::Warn, format!("Лицензия PAID: {error}")),
+                }
+                push_status(&mut ctx, Scan::Settings);
+                ctx.busy(None);
+            }
+            #[cfg(unix)]
+            Cmd::OpenPaidStorefront => {
+                ctx.busy(Some("Открываем Витрину PAID"));
+                let res = (|| -> Result<String, String> {
+                    let device = load_or_rotate_paid_device()?;
+                    device.register().map_err(String::from)?;
+                    Ok(device.code)
+                })();
+                match res {
+                    Ok(code) => {
+                        let _ = crate::utils::set_clipboard_text(&code);
+                        crate::utils::open_url_as_user(&format!(
+                            "https://nova.gratis/store/#code={code}"
+                        ));
+                        ctx.log(
+                            Level::Info,
+                            "Витрина открыта в браузере (для терминала по SSH используйте 8-значный код подключения с основного устройства).",
+                        );
+                    }
+                    Err(error) => ctx.log(Level::Err, format!("PAID: {error}")),
+                }
+                push_status(&mut ctx, Scan::Settings);
+                ctx.busy(None);
+            }
+            #[cfg(windows)]
+            Cmd::ScanWsl => {
+                ctx.busy(Some("Поиск agy в WSL"));
+                let found = crate::paid_wsl::scan_all_distros();
+                if found.is_empty() {
+                    ctx.log(Level::Warn, "Antigravity CLI (agy) не найден в дистрибутивах WSL.");
+                } else {
+                    for inst in &found {
+                        ctx.log(
+                            Level::Ok,
+                            format!("WSL {}: найден agy в {}", inst.distro, inst.linux_dir),
+                        );
+                    }
+                }
                 push_status(&mut ctx, Scan::Deep);
                 ctx.busy(None);
             }
@@ -728,6 +1300,27 @@ fn run_worker(
     }
 }
 
+#[cfg(unix)]
+fn load_or_rotate_paid_device() -> Result<crate::paid::Device, String> {
+    if crate::paid::Device::exists() {
+        match crate::paid::Device::load() {
+            Ok(device) => {
+                let auth_required = crate::paid::load_license_cache(&device.code)
+                    .and_then(|c| c.reason)
+                    == Some(crate::paid::LicenseReason::AuthorizationRequired);
+                if auth_required {
+                    crate::paid::Device::rotate()
+                } else {
+                    Ok(device)
+                }
+            }
+            Err(_) => crate::paid::Device::rotate(),
+        }
+    } else {
+        crate::paid::Device::load_or_create()
+    }
+}
+
 /// The one thing that runs on its own, before the user has touched anything.
 ///
 /// `refresh_pinned_hosts` exists because the host routes that keep our queries
@@ -736,23 +1329,27 @@ fn run_worker(
 /// inside a tunnel it strips the rules outright (G29). In a console that was
 /// invisible and harmless; in a window it reads as the tool spontaneously
 /// disabling itself, so the flip is watched for and explained.
-fn startup_housekeeping(ctx: &mut Ctx) {
+fn startup_housekeeping(ctx: &mut Ctx) -> bool {
+    let mut changed = false;
     #[cfg(windows)]
     let _ = crate::launch_guard::uninstall();
     #[cfg(windows)]
     let paid_startup = {
         let apps = crate::paid::active_apps();
         if apps.is_empty()
-            || (crate::paid_windows::kill_switch_configured(&apps)
+            || (crate::paid_windows::verify_kill_switch(&apps).is_ok()
                 && !background::relay_is_outdated())
         {
             false
         } else {
             ctx.busy(Some("Настраиваем защиту PAID…"));
-            match crate::paid_windows::transition_apps(&apps) {
-                Ok(()) => {
+            match crate::paid_windows::transition_apps_with_report(&apps) {
+                Ok(warning) => {
                     ctx.settings = Settings::load();
                     ctx.log(Level::Ok, "Защита PAID применена автоматически.");
+                    if let Some(msg) = warning {
+                        ctx.log(Level::Warn, msg);
+                    }
                 }
                 Err(error) => ctx.log(
                     Level::Err,
@@ -765,11 +1362,14 @@ fn startup_housekeeping(ctx: &mut Ctx) {
     };
     #[cfg(not(windows))]
     let paid_startup = false;
-    if crate::update::started_after_install() && !paid_startup {
-        refresh_installed_services(ctx);
+    if paid_startup {
+        changed = true;
+    }
+    if crate::update::started_after_install() && !paid_startup && refresh_installed_services(ctx) {
+        changed = true;
     }
     if !cfg!(target_os = "windows") || !is_admin() {
-        return;
+        return changed;
     }
     #[cfg(windows)]
     if matches!(crate::launch_guard::updater_busy(&crate::watchdog::updater_dirs()), Ok(false)) {
@@ -778,6 +1378,7 @@ fn startup_housekeeping(ctx: &mut Ctx) {
             && background::is_watchdog_enabled()
         {
             set_watchdog(ctx, true);
+            changed = true;
         }
         match crate::sidecar::reap_orphans() {
             Ok(n) if n > 0 => ctx.log(Level::Info, format!("Закрыто осиротевших процессов Antigravity: {n}")),
@@ -788,25 +1389,30 @@ fn startup_housekeeping(ctx: &mut Ctx) {
     let before = dns::is_nrpt_applied();
     dns::refresh_pinned_hosts();
     dns::invalidate_cache();
-    if before && !dns::is_nrpt_applied() {
+    let after = dns::is_nrpt_applied();
+    if before != after {
+        changed = true;
+    }
+    if before && !after {
         ctx.log(
             Level::Warn,
             "Antigravity идёт через активный VPN — правила DNS сняты, чтобы не перебивать \
              ваш туннель. Выключите VPN и включите «Обход через DNS» заново.",
         );
     }
+    changed
 }
 
-fn refresh_installed_services(ctx: &mut Ctx) {
+fn refresh_installed_services(ctx: &mut Ctx) -> bool {
     let relay = background::is_enabled();
     let watchdog = background::is_watchdog_enabled();
     if !relay && !watchdog {
-        return;
+        return false;
     }
     #[cfg(windows)]
     if !is_admin() {
         ctx.log(Level::Info, "Для обновления фоновых служб перезапустите AI Unlocker от имени администратора.");
-        return;
+        return false;
     }
     let result = if relay {
         background::ensure_running()
@@ -816,6 +1422,7 @@ fn refresh_installed_services(ctx: &mut Ctx) {
     if let Err(error) = result {
         ctx.log(Level::Warn, format!("Не удалось обновить фоновую службу: {error}"));
     }
+    true
 }
 
 /// Whether the provider can be asked at all: everything can, except the user's
@@ -937,7 +1544,7 @@ fn settings_only_status(ctx: &Ctx, prev: Status) -> Status {
 }
 
 impl Status {
-    /// The four switches that are nothing but a field of `settings.json`, plus
+    /// The switches that are nothing but a field of `settings.json`, plus
     /// the provider list they order. Written once so `read_status` and
     /// `settings_only_status` cannot drift apart — the bug that would produce is
     /// a switch that answers differently depending on which path drew it.
@@ -947,14 +1554,17 @@ impl Status {
         self.own_proxy_configured = self.own_proxy.is_on() || upstream::parse(&s.own_proxy).is_ok();
         self.group_proxy_configured = s.group_proxy_configured();
         let active_paid = crate::paid::active_apps();
+        #[cfg(windows)]
         for row in &mut self.paid_apps {
             row.active = active_paid.contains(&row.app);
         }
-        let ag_paid = active_paid.iter().any(|app| app.is_antigravity());
+        // Linux selects the route at launch, so FREE remains available for the
+        // other clients while a per-user PAID entry is enabled.
+        let ag_paid = cfg!(windows) && active_paid.iter().any(|app| app.is_antigravity());
         if ag_paid {
             self.dns = State::Blocked("Активен Antigravity PAID".into());
             self.local_proxy = State::Blocked("Активен Antigravity PAID".into());
-            self.group_proxy = State::OffNote("Отключён: активен Antigravity PAID".into());
+            self.group_proxy = State::Blocked("Не требуется: активен PAID".into());
         } else {
             self.group_proxy = if s.group_proxy_wanted() && crate::group::key_rejected() {
                 State::Partial(crate::group::KEY_DEAD_NOTE.into())
@@ -963,6 +1573,14 @@ impl Status {
             };
         }
         self.custom_dns_text = s.custom_dns.clone();
+        self.paid_linux_direct_net = s.paid_linux_direct_net;
+        self.paid_direct_bypass.clone_from(&s.paid_direct_bypass);
+        self.telemetry_disable_claude = s.telemetry_disable_claude;
+        self.claude_telemetry_offer =
+            s.should_offer_claude_telemetry(claude_is_installed(&self.paid_apps));
+        self.telemetry_disable_vscode = s.telemetry_disable_vscode;
+        self.vscode_telemetry_offer =
+            s.should_offer_vscode_telemetry(vscode_is_installed(&self.paid_apps));
         self.dns_rotation = if s.rotate_providers {
             State::On
         } else {
@@ -986,6 +1604,54 @@ impl Status {
     }
 }
 
+fn claude_is_installed(paid_apps: &[crate::paid::PaidAppStatus]) -> bool {
+    crate::telemetry::is_claude_present_real()
+        || paid_apps.iter().any(|r| {
+            matches!(
+                r.app,
+                crate::paid::PaidApp::ClaudeCode | crate::paid::PaidApp::ClaudeDesktop
+            ) && r.found
+        })
+}
+
+fn vscode_is_installed(paid_apps: &[crate::paid::PaidAppStatus]) -> bool {
+    crate::telemetry::is_vscode_present_real()
+        || paid_apps.iter().any(|r| {
+            matches!(
+                r.app,
+                crate::paid::PaidApp::AntigravityVscode | crate::paid::PaidApp::CodexVscode
+            ) && r.found
+        })
+}
+
+fn settle_telemetry_defaults_for(settings: &mut Settings, claude_installed: bool) -> bool {
+    if settings.telemetry_claude_init != crate::settings::TelemetryInit::Unsettled {
+        return false;
+    }
+    if claude_installed {
+        settings.telemetry_disable_claude = true;
+        settings.telemetry_claude_init = crate::settings::TelemetryInit::Settled;
+    } else {
+        settings.telemetry_disable_claude = false;
+        settings.telemetry_claude_init = crate::settings::TelemetryInit::AbsentAtInit;
+    }
+    true
+}
+
+fn settle_vscode_telemetry_defaults_for(settings: &mut Settings, vscode_installed: bool) -> bool {
+    if settings.telemetry_vscode_init != crate::settings::TelemetryInit::Unsettled {
+        return false;
+    }
+    if vscode_installed {
+        settings.telemetry_disable_vscode = true;
+        settings.telemetry_vscode_init = crate::settings::TelemetryInit::Settled;
+    } else {
+        settings.telemetry_disable_vscode = false;
+        settings.telemetry_vscode_init = crate::settings::TelemetryInit::AbsentAtInit;
+    }
+    true
+}
+
 fn on_off(v: bool) -> State {
     if v {
         State::On
@@ -1004,6 +1670,48 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
     // there is nothing here for them to race over.
     let settings = &ctx.settings;
     let patched_seen = &ctx.patched_seen;
+    #[cfg(windows)]
+    let (
+        installs,
+        watchdog,
+        dns_probe,
+        local_proxy,
+        own_proxy,
+        own_proxy_text,
+        relay_outdated,
+        msix,
+        paid_restart_needed,
+        desktop_wsl_distro,
+    ) = std::thread::scope(|scope| {
+        let installs = scope.spawn(move || collect_installs(settings, deep, patched_seen));
+        let watchdog = scope.spawn(move || read_watchdog(admin));
+        let dns_probe = scope.spawn(probe_dns);
+        let local_proxy = scope.spawn(move || read_local_proxy(settings));
+        let own_proxy = scope.spawn(read_own_proxy);
+        let own_proxy_text = scope.spawn(move || own_proxy_display(settings));
+        let relay_outdated = scope.spawn(background::relay_is_outdated);
+        let msix = scope.spawn(crate::paid_windows::discover_msix_packages);
+        let paid_restart_needed = scope.spawn(|| {
+            crate::paid_windows::paid_apps_needing_restart()
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        });
+        let desktop_wsl_distro = scope.spawn(crate::paid_windows::antigravity_desktop_wsl_distro);
+        (
+            installs.join().unwrap_or_default(),
+            watchdog.join().unwrap_or(State::Off),
+            dns_probe.join().unwrap_or((false, false)),
+            local_proxy.join().unwrap_or(State::Off),
+            own_proxy.join().unwrap_or(State::Off),
+            own_proxy_text.join().unwrap_or_default(),
+            relay_outdated.join().unwrap_or(false),
+            msix.join().unwrap_or_default(),
+            paid_restart_needed.join().unwrap_or_default(),
+            desktop_wsl_distro.join().unwrap_or(None),
+        )
+    });
+    #[cfg(not(windows))]
     let (installs, watchdog, dns_probe, local_proxy, own_proxy, own_proxy_text, relay_outdated) =
         std::thread::scope(|scope| {
             let installs = scope.spawn(move || collect_installs(settings, deep, patched_seen));
@@ -1043,9 +1751,19 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
     };
 
     #[cfg(windows)]
-    let paid_apps = crate::paid_windows::discover_apps(&installs);
-    #[cfg(not(windows))]
+    let paid_apps = crate::paid_windows::discover_apps_with_msix(&installs, msix);
+    #[cfg(target_os = "linux")]
+    let paid_apps = crate::paid_linux_entries::statuses(&installs);
+    #[cfg(target_os = "linux")]
+    let paid_cli_warnings = crate::paid_linux_entries::path_warnings(&installs);
+    #[cfg(not(target_os = "linux"))]
+    let paid_cli_warnings = Vec::new();
+    #[cfg(not(any(windows, target_os = "linux")))]
     let paid_apps = Vec::new();
+    #[cfg(not(windows))]
+    let paid_restart_needed = Vec::new();
+    #[cfg(not(windows))]
+    let desktop_wsl_distro = None;
 
     Status {
         admin,
@@ -1063,6 +1781,12 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         own_proxy,
         own_proxy_text,
         custom_dns_text: ctx.settings.custom_dns.clone(),
+        paid_linux_direct_net: false,
+        paid_direct_bypass: String::new(),
+        telemetry_disable_claude: true,
+        claude_telemetry_offer: false,
+        telemetry_disable_vscode: true,
+        vscode_telemetry_offer: false,
         group_proxy: State::Off,
         own_proxy_configured: false,
         group_proxy_configured: false,
@@ -1074,7 +1798,10 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         relay_egress: ctx.relay_egress,
         providers: Vec::new(),
         paid_apps,
+        paid_cli_warnings,
+        paid_restart_needed,
         installs,
+        desktop_wsl_distro,
     }
     .with_settings_switches(&ctx.settings)
 }
@@ -1211,7 +1938,13 @@ fn dns_state(
                 State::Off
             }
         }
-        (false, true) => State::Partial("служба работает, правил нет".into()),
+        (false, true) => {
+            if cfg!(target_os = "windows") {
+                State::Partial("служба работает, правил нет".into())
+            } else {
+                State::On
+            }
+        }
         (false, false) => {
             if !admin && cfg!(target_os = "windows") {
                 State::Blocked("нужны права администратора".into())
@@ -1332,6 +2065,18 @@ fn collect_installs(
             },
         });
     }
+    #[cfg(windows)]
+    if crate::paid_wsl::wsl_available() {
+        let wsl_installs = crate::paid_wsl::discover_installs_fast();
+        if !rows.iter().any(|r| r.label == "Antigravity CLI (WSL)") {
+            rows.push(InstallRow {
+                label: "Antigravity CLI (WSL)",
+                patched: None,
+                manual: false,
+                path: wsl_installs.first().map(|i| i.unc_dir.clone()),
+            });
+        }
+    }
     // Anything the user pointed at that does not answer to one of the three
     // names still gets a row - it is theirs, and dropping it silently would look
     // like the pencil did nothing.
@@ -1347,19 +2092,32 @@ fn collect_installs(
         });
     }
 
-    for row in &mut rows {
-        let Some(path) = row.path.clone() else {
-            continue;
-        };
-        if deep {
-            let state = patch_binary::inspect_install(&path);
-            row.patched = if state.is_empty() {
-                None
-            } else {
-                Some(state.fully_patched())
-            };
-        } else {
-            row.patched = seen.get(&path).copied();
+    if deep {
+        let inspected: Vec<Option<bool>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let path = row.path.as_deref();
+                    scope.spawn(move || {
+                        let path = path?;
+                        let state = patch_binary::inspect_install(path);
+                        (!state.is_empty()).then(|| state.fully_patched())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(None))
+                .collect()
+        });
+        for (row, patched) in rows.iter_mut().zip(inspected) {
+            row.patched = patched;
+        }
+    } else {
+        for row in &mut rows {
+            if let Some(path) = &row.path {
+                row.patched = seen.get(path).copied();
+            }
         }
     }
     rows
@@ -1487,7 +2245,15 @@ fn apply(ctx: &mut Ctx, cap: Cap, on: bool) {
                 ctx.log(Level::Warn, "Добавьте код для прокси из группы.");
                 return;
             }
-            ctx.settings.group_proxy = on;
+            if ctx.settings.group_proxy != on {
+                let mut settings = ctx.settings.clone();
+                settings.group_proxy = on;
+                if !settings.save() {
+                    ctx.log(Level::Err, "Не удалось сохранить состояние FREE.");
+                    return;
+                }
+                ctx.settings = settings;
+            }
             ctx.log(
                 Level::Ok,
                 if on {
@@ -1528,15 +2294,15 @@ fn enable_all(ctx: &mut Ctx) {
         }
         ctx.log(
             Level::Ok,
-            "Готово. Для Antigravity активен платный режим PAID.",
+            "Готово. Для Antigravity активен режим PAID.",
         );
         return;
     }
-    // Nothing but a line in settings.json, so it needs nobody's permission.
-    // The service they ride on is brought up below, with DNS.
-    ctx.settings.group_proxy = ctx.settings.group_proxy_configured();
-    let dns_on =
-        dns::is_nrpt_applied() && background::is_running() && !background::relay_is_outdated();
+    let dns_on = if cfg!(target_os = "windows") {
+        dns::is_nrpt_applied() && background::is_running() && !background::relay_is_outdated()
+    } else {
+        ctx.settings.dns && background::is_running() && !background::relay_is_outdated()
+    };
     if !dns_on {
         if !admin {
             // Said only when it is actually missing: the card offers this button
@@ -1592,10 +2358,33 @@ fn repair(ctx: &mut Ctx) {
     ctx.log(Level::Ok, "Служба обхода переустановлена и запущена.");
     #[cfg(windows)]
     {
-        let apps = crate::paid::active_apps();
+        let mut apps = crate::paid::active_apps();
         if !apps.is_empty() {
-            match crate::paid_windows::apply_apps(&apps) {
-                Ok(()) => ctx.log(Level::Ok, "Защита PAID применена."),
+            let installs = collect_install_rows_fast();
+            let discovered = crate::paid_windows::discover_apps(&installs);
+            let missing: Vec<_> = apps
+                .iter()
+                .copied()
+                .filter(|app| discovered.iter().any(|row| row.app == *app && !row.found))
+                .collect();
+            if !missing.is_empty() {
+                let names: Vec<_> = missing.iter().map(|app| app.label()).collect();
+                ctx.log(
+                    Level::Warn,
+                    format!(
+                        "Пропускаю отсутствующие приложения в PAID: {}",
+                        names.join(", ")
+                    ),
+                );
+                apps.retain(|app| !missing.contains(app));
+            }
+            match crate::paid_windows::apply_apps_with_report(&apps) {
+                Ok(warning) => {
+                    ctx.log(Level::Ok, "Защита PAID применена.");
+                    if let Some(msg) = warning {
+                        ctx.log(Level::Warn, msg);
+                    }
+                }
                 Err(error) => ctx.log(Level::Err, format!("Не удалось применить защиту PAID: {error}")),
             }
             if apps.iter().any(|app| app.is_antigravity()) {
@@ -1647,6 +2436,58 @@ fn settle_decline(ctx: &mut Ctx) {
 /// closes a process only when a binary it holds cannot be written otherwise -
 /// and Desktop restarts its language server by itself and reloads the window,
 /// which is what brings a black window back to life.
+fn has_locked_binary(inst: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        crate::patch_binary::binary_targets(inst)
+            .iter()
+            .any(|t| crate::patch_binary::is_image_locked(t))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = inst;
+        false
+    }
+}
+
+fn force_close_install(inst: &Path) {
+    #[cfg(windows)]
+    {
+        let targets = crate::patch_binary::binary_targets(inst);
+        let mut apps: Vec<PathBuf> = Vec::new();
+        for t in &targets {
+            if let Some(app) = crate::patch_binary::owner_app(t) {
+                if !apps.contains(&app) {
+                    apps.push(app);
+                }
+            }
+        }
+        for app in &apps {
+            crate::patch_binary::quit_app(app);
+        }
+        for t in &targets {
+            crate::patch_binary::kill_holder(t);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while has_locked_binary(inst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = inst;
+    }
+}
+
+fn finish_startup_auto_patch(ctx: &mut Ctx, housekeeping_changed: bool) {
+    if auto_patch_found(ctx) {
+        push_status(ctx, Scan::Deep);
+    } else if housekeeping_changed {
+        push_status(ctx, Scan::System);
+    }
+    ctx.busy(None);
+}
+
 fn auto_patch_found(ctx: &mut Ctx) -> bool {
     // Only while the switch is drawn on («при включенной опции»). Its state is
     // the standalone task, which a user without admin rights cannot have and
@@ -1668,30 +2509,56 @@ fn auto_patch_found(ctx: &mut Ctx) -> bool {
                 .collect()
         })
         .unwrap_or_default();
-    patch_found(ctx, found)
+    patch_found(ctx, found, false)
 }
 
 /// Patches the given installs without closing anything. The shared body of
 /// auto-patch and of the row's «Пропатчить» button, which is what a user is left
 /// with when the automatic pass could not write.
-fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>) -> bool {
+fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>, interactive: bool) -> bool {
     if found.is_empty() {
         return false;
     }
 
-    ctx.busy(Some("Автопатч"));
+    if !interactive {
+        ctx.busy(Some("Автопатч"));
+    }
     let mut wrote = false;
     for (label, inst) in found {
         // Never a password prompt nobody asked for: the automatic pass leaves a
         // root-owned install to the button, which asks.
         if crate::elevate::needs_root(&inst) {
-            ctx.log(
-                Level::Warn,
-                format!(
-                    "Автопатч: {} — установка принадлежит root. Нажмите «Включить всё» и введите пароль.",
-                    label
-                ),
-            );
+            if interactive {
+                let where_ = crate::utils::mask_path(&inst.display().to_string());
+                ctx.log(
+                    Level::Step,
+                    format!("{where_} принадлежит root — запрашиваю пароль для записи патча"),
+                );
+                match crate::elevate::patch_as_root(&inst) {
+                    Ok(done) => {
+                        wrote = true;
+                        if done.proxy_var {
+                            ctx.proxy_var_carried = Some(true);
+                        }
+                        if done.proxy_var_retryable {
+                            ctx.proxy_var_retryable = true;
+                        }
+                        ctx.log(Level::Ok, format!("{} — {}", done.label, where_));
+                        for w in done.warnings {
+                            ctx.log(Level::Warn, w);
+                        }
+                    }
+                    Err(e) => ctx.log(Level::Err, format!("{where_} — {e}")),
+                }
+            } else {
+                ctx.log(
+                    Level::Warn,
+                    format!(
+                        "Автопатч: {} — установка принадлежит root. Нажмите «Пропатчить» в «Интеграции» или «Включить всё» и введите пароль.",
+                        label
+                    ),
+                );
+            }
             continue;
         }
         let mut patched = 0usize;
@@ -1938,6 +2805,70 @@ fn disable_client_patch(ctx: &mut Ctx) {
     }
 }
 
+fn unpatch_single_install(ctx: &mut Ctx, inst: &Path) {
+    let where_ = crate::utils::mask_path(&inst.display().to_string());
+    ctx.log(Level::Step, format!("Снятие патча: {}", where_));
+
+    // Keep the watchdog from immediately re-patching this install (I20).
+    ctx.settings.patch_declined = true;
+    ctx.settings.save();
+
+    let want_relay = ctx.settings.dns;
+    background::disable_watchdog();
+    if let Err(e) = background::disable() {
+        ctx.log(Level::Warn, format!("Служба DNS не остановлена: {}", e));
+    }
+
+    patch_binary::kill_affected_processes();
+
+    let patched_here = patch_binary::inspect_install(inst)
+        .files
+        .iter()
+        .any(|(_, st)| *st == patch_binary::FileState::Patched);
+    let done = if patched_here && crate::elevate::needs_root(inst) {
+        ctx.log(
+            Level::Info,
+            format!("{} — установка принадлежит root, запрашиваю пароль", where_),
+        );
+        match crate::elevate::unpatch_as_root(inst) {
+            Ok(d) => d,
+            Err(e) => {
+                ctx.log(Level::Err, format!("{} — {}", where_, e));
+                if want_relay {
+                    if let Err(err) = background::ensure_running() {
+                        ctx.log(Level::Warn, format!("Служба DNS не перезапущена: {}", err));
+                    }
+                }
+                return;
+            }
+        }
+    } else {
+        crate::elevate::revert_files(inst)
+    };
+    for e in &done.errors {
+        ctx.log(Level::Err, format!("{} — {}", where_, e));
+    }
+    for w in &done.warnings {
+        ctx.log(Level::Warn, format!("{} — {}", where_, w));
+    }
+    if let Err(e) = endpoint::remove_ide(inst) {
+        ctx.log(Level::Warn, format!("Оверрайд эндпоинта не снят: {}", e));
+    }
+    ctx.log(
+        Level::Ok,
+        format!("{} — возвращено файлов: {}", where_, done.files),
+    );
+
+    if want_relay {
+        if let Err(e) = background::ensure_running() {
+            ctx.log(
+                Level::Warn,
+                format!("Служба DNS не перезапущена: {}", e),
+            );
+        }
+    }
+}
+
 // --- watchdog --------------------------------------------------------------
 
 fn set_watchdog(ctx: &mut Ctx, on: bool) {
@@ -1974,36 +2905,50 @@ fn enable_dns(ctx: &mut Ctx) {
     }
     ctx.log(Level::Ok, "Локальная служба DNS запущена.");
 
-    match dns::setup_dns_nrpt() {
-        Ok(outcome) => {
-            dns::invalidate_cache();
-            // The rules are in; what the client cached before them is not ours
-            // to keep (G75). The relay does the same at its own start.
-            dns::flush_client_cache();
-            if outcome.stood_down_for_vpn {
-                // Not a failure, and not "on" either: with the client measured
-                // inside a tunnel the rules would override the resolver the user
-                // turned on, and the substituted address is reached through the
-                // tunnel anyway (D13, G26, G29).
-                ctx.log(
-                    Level::Warn,
-                    "Обнаружен активный VPN, через который идёт Antigravity — \
-                     правила DNS не создавались. Выключите VPN и включите переключатель заново.",
-                );
-            } else {
-                ctx.log(Level::Ok, "Правила DNS установлены.");
-            }
-            if let Some(note) = dns::outcome_note(&outcome) {
-                ctx.log(Level::Info, strip_ansi(&note));
-            }
+    #[cfg(windows)]
+    if !crate::paid::is_app_active(crate::paid::PaidApp::GeminiDesktop) {
+        if let Err(e) = crate::paid_windows::configure_gemini_desktop_free(
+            true,
+            crate::proxy::port(),
+        ) {
+            ctx.log(Level::Warn, format!("Gemini Desktop (FREE): {e}"));
         }
-        Err(e) => ctx.log(Level::Err, format!("Правила DNS не установлены: {}", e)),
     }
 
-    // Both of these were taken down *by* `disable_dns` rather than by the user,
-    // so they come back with it. Anything the user switched off themselves stays
-    // off: these read the saved wish, not the previous system state.
-    if ctx.settings.local_proxy && !endpoint::proxy_env_is_ours() {
+    // System NRPT rules exist on Windows only; on macOS/Linux `ag_proxy`
+    // resolves gate hosts through its DoH/DoT pool without port-53 rules.
+    if cfg!(target_os = "windows") {
+        match dns::setup_dns_nrpt() {
+            Ok(outcome) => {
+                dns::invalidate_cache();
+                // The rules are in; what the client cached before them is not ours
+                // to keep (G75). The relay does the same at its own start.
+                dns::flush_client_cache();
+                if outcome.stood_down_for_vpn {
+                    // Not a failure, and not "on" either: with the client measured
+                    // inside a tunnel the rules would override the resolver the user
+                    // turned on, and the substituted address is reached through the
+                    // tunnel anyway (D13, G26, G29).
+                    ctx.log(
+                        Level::Warn,
+                        "Обнаружен активный VPN, через который идёт Antigravity — \
+                         правила DNS не создавались. Выключите VPN и включите переключатель заново.",
+                    );
+                } else {
+                    ctx.log(Level::Ok, "Правила DNS установлены.");
+                }
+                if let Some(note) = dns::outcome_note(&outcome) {
+                    ctx.log(Level::Info, strip_ansi(&note));
+                }
+            }
+            Err(e) => ctx.log(Level::Err, format!("Правила DNS не установлены: {}", e)),
+        }
+    }
+
+    // Local proxy is always kept active alongside bypass methods, and auto-patch
+    // returns when wanted.
+    ctx.settings.local_proxy = true;
+    if !endpoint::proxy_env_is_ours() {
         enable_local_proxy(ctx);
     }
     if ctx.settings.auto_patch_wanted() && !background::is_watchdog_enabled() {
@@ -2029,9 +2974,11 @@ fn disable_dns(ctx: &mut Ctx) {
     }
 
     // I45: both steps run regardless of what the first one did.
-    dns::remove_dns_nrpt();
-    dns::invalidate_cache();
-    ctx.log(Level::Ok, "Правила DNS сняты.");
+    if cfg!(target_os = "windows") {
+        dns::remove_dns_nrpt();
+        dns::invalidate_cache();
+        ctx.log(Level::Ok, "Правила DNS сняты.");
+    }
     if keep_relay {
         ctx.log(
             Level::Info,
@@ -2348,13 +3295,24 @@ fn enable_local_proxy(ctx: &mut Ctx) {
     let url = proxy::url_at(port);
 
     match endpoint::apply_proxy(&url, "") {
-        Ok(_) => ctx.log(Level::Ok, "Локальный прокси включён."),
+        Ok(_) => {
+            #[cfg(windows)]
+            match crate::paid_windows::configure_gemini_desktop_free(true, port) {
+                Ok(()) => {}
+                Err(e) => ctx.log(Level::Warn, format!("Gemini Desktop (FREE): {e}")),
+            }
+            ctx.log(Level::Ok, "Локальный прокси включён.");
+        }
         Err(e) => ctx.log(Level::Err, format!("Не удалось включить: {}", e)),
     }
 }
 
 fn disable_local_proxy(ctx: &mut Ctx) {
     let url = proxy::proxy_url();
+    #[cfg(windows)]
+    if let Err(e) = crate::paid_windows::configure_gemini_desktop_free(false, 0) {
+        ctx.log(Level::Warn, format!("Gemini Desktop (FREE): {e}"));
+    }
     // I45 again: `remove_proxy` collects its own failures and joins them, so a
     // half-failed removal still takes off everything it can.
     match endpoint::remove_proxy(&url, "") {
@@ -2368,25 +3326,28 @@ fn disable_local_proxy(ctx: &mut Ctx) {
 /// Saves the user's own DNS server(s): IPv4 addresses, `https://` (DoH) and
 /// `tls://` (DoT) servers. Anything else is refused with the reason, and the
 /// slot stays as it was.
-fn set_custom_dns(ctx: &mut Ctx, text: &str) {
+fn set_custom_dns(ctx: &mut Ctx, text: &str) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
         ctx.settings.custom_dns.clear();
-        ctx.log(Level::Ok, "Свой DNS убран.");
-        return;
+        let msg = "Свой DNS убран.".to_string();
+        ctx.log(Level::Ok, &msg);
+        return Ok(msg);
     }
     let found = match crate::resolvers::parse_custom_dns(text) {
         Ok(found) if !found.is_empty() => found,
-        Ok(_) => return,
+        Ok(_) => return Ok(String::new()),
         Err(e) => {
-            ctx.log(
-                Level::Err,
+            let msg = if e.contains("не поддерживается") {
+                e
+            } else {
                 format!(
-                    "{} Принимаются IPv4-адрес (77.88.8.8), DoH (https://dns.example.com/dns-query)                      и DoT (tls://dns.example.com), через пробел.",
+                    "{} Принимаются IPv4-адрес (77.88.8.8), DoH (https://dns.example.com/dns-query) и DoT (tls://dns.example.com), через пробел.",
                     e
-                ),
-            );
-            return;
+                )
+            };
+            ctx.log(Level::Err, &msg);
+            return Err(msg);
         }
     };
     ctx.settings.custom_dns = found.iter().map(|s| s.text()).collect::<Vec<_>>().join(" ");
@@ -2399,6 +3360,7 @@ fn set_custom_dns(ctx: &mut Ctx, text: &str) {
             ctx.settings.custom_dns
         ),
     );
+    Ok(format!("Сохранено: {}", ctx.settings.custom_dns))
 }
 
 fn proxy_saved(ctx: &Ctx, cap: Cap, result: Result<(), String>) {
@@ -2667,8 +3629,13 @@ mod tests {
     fn a_service_running_for_a_route_does_not_pin_the_dns_switch_on() {
         let off = dns_state(true, false, true, None, true, false);
         assert!(!off.is_on());
-        let broken = dns_state(true, false, true, None, true, true);
-        assert!(broken.is_on());
+        let wanted = dns_state(true, false, true, None, true, true);
+        assert!(wanted.is_on());
+        if cfg!(target_os = "windows") {
+            assert_eq!(wanted, State::Partial("служба работает, правил нет".into()));
+        } else {
+            assert_eq!(wanted, State::On);
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -2733,6 +3700,37 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settings_refresh_tracks_both_directions_of_linux_paid_direct_net() {
+        let mut settings = Settings::default();
+        settings.paid_linux_direct_net = true;
+        settings.paid_direct_bypass = "203.0.113.10:22".into();
+        let on = blank_status().with_settings_switches(&settings);
+        assert!(on.paid_linux_direct_net);
+        assert_eq!(on.paid_direct_bypass, settings.paid_direct_bypass);
+
+        let off = on.with_settings_switches(&Settings::default());
+        assert!(!off.paid_linux_direct_net);
+        assert!(off.paid_direct_bypass.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settings_refresh_keeps_linux_paid_route_and_free_proxy() {
+        let mut status = blank_status();
+        status.local_proxy = State::On;
+        status.paid_apps.push(crate::paid::PaidAppStatus {
+            app: crate::paid::PaidApp::AntigravityDesktop,
+            found: true,
+            path_hint: None,
+            active: true,
+        });
+        let status = status.with_settings_switches(&Settings::default());
+        assert!(status.paid_apps[0].active);
+        assert_eq!(status.local_proxy, State::On);
+    }
+
     fn blank_status() -> Status {
         Status {
             admin: true,
@@ -2749,11 +3747,20 @@ mod tests {
             vpn: None,
             own_proxy_text: String::new(),
             custom_dns_text: String::new(),
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
+            telemetry_disable_claude: true,
+            claude_telemetry_offer: false,
+            telemetry_disable_vscode: true,
+            vscode_telemetry_offer: false,
             relay_outdated: false,
             relay_running: false,
             rules: false,
             providers: Vec::new(),
             paid_apps: Vec::new(),
+            paid_cli_warnings: Vec::new(),
+            paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         }
     }
@@ -2789,5 +3796,203 @@ mod tests {
             dns_state(true, true, true, Some(VpnSeen::CarryingClient), true, true),
             State::On
         );
+    }
+
+    #[test]
+    fn set_custom_dns_saves_valid_servers_and_keeps_prior_on_error() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut settings = Settings::default();
+        settings.disabled_providers.push(crate::resolvers::CUSTOM_NAME.into());
+        let mut ctx = Ctx {
+            settings,
+            events: tx,
+            wake: Box::new(|| {}),
+            proxy_var_carried: None,
+            proxy_var_retryable: false,
+            patched_seen: HashMap::new(),
+            vpn: None,
+            relay_egress: None,
+            last: None,
+            dns_probe: (false, false),
+            carrier_set_proxy: false,
+        };
+
+        let ok = set_custom_dns(&mut ctx, "1.1.1.1 https://dns.google/dns-query tls://dns.quad9.net")
+            .expect("valid servers should save");
+        assert!(ok.contains("1.1.1.1"));
+        assert_eq!(
+            ctx.settings.custom_dns,
+            "1.1.1.1 https://dns.google/dns-query tls://dns.quad9.net"
+        );
+        assert!(!ctx
+            .settings
+            .disabled_providers
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(crate::resolvers::CUSTOM_NAME)));
+
+        let err = set_custom_dns(&mut ctx, "not-a-server").expect_err("invalid input should fail");
+        assert!(!err.is_empty());
+        assert_eq!(
+            ctx.settings.custom_dns,
+            "1.1.1.1 https://dns.google/dns-query tls://dns.quad9.net"
+        );
+
+        let cleared = set_custom_dns(&mut ctx, "   ").expect("empty input should clear");
+        assert!(cleared.contains("убран"));
+        assert!(ctx.settings.custom_dns.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn has_locked_binary_detects_exclusive_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("ag-lock-test-{}", std::process::id()));
+        let bin_dir = dir.join("resources").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("language_server.exe");
+        std::fs::write(&bin, b"test").unwrap();
+
+        assert!(!has_locked_binary(&dir));
+
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&bin)
+            .unwrap();
+        assert!(has_locked_binary(&dir));
+
+        drop(guard);
+        assert!(!has_locked_binary(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_auto_patch_always_clears_busy_even_when_patch_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "ag-startup-busy-{}-{}",
+            std::process::id(),
+            crate::paid::next_conn_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let agy_name = if cfg!(windows) { "agy.exe" } else { "agy" };
+        std::fs::write(dir.join(agy_name), b"unknown binary without signature").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut settings = Settings::default();
+        settings.auto_patch = true;
+        settings.patch_declined = false;
+        let mut status = blank_status();
+        status.watchdog = State::On;
+        status.installs = vec![InstallRow {
+            path: Some(dir.clone()),
+            label: "Antigravity CLI",
+            patched: Some(false),
+            manual: false,
+        }];
+        let mut ctx = Ctx {
+            settings,
+            events: tx,
+            wake: Box::new(|| {}),
+            proxy_var_carried: None,
+            proxy_var_retryable: false,
+            patched_seen: HashMap::new(),
+            vpn: None,
+            relay_egress: None,
+            last: Some(status),
+            dns_probe: (false, false),
+            carrier_set_proxy: false,
+        };
+
+        finish_startup_auto_patch(&mut ctx, false);
+
+        let busy_events: Vec<Option<String>> = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                Event::Busy(what) => Some(what),
+                _ => None,
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            busy_events.iter().any(|w| w.as_deref() == Some("Автопатч")),
+            "expected startup auto-patch to set Busy(Автопатч), got {busy_events:?}"
+        );
+        assert_eq!(
+            busy_events.last(),
+            Some(&None),
+            "expected startup auto-patch to clear Busy(None), got {busy_events:?}"
+        );
+    }
+
+    #[test]
+    fn settle_telemetry_defaults_enables_only_when_claude_installed() {
+        let mut s_present = Settings::default();
+        assert!(settle_telemetry_defaults_for(&mut s_present, true));
+        assert!(s_present.telemetry_disable_claude);
+        assert_eq!(
+            s_present.telemetry_claude_init,
+            crate::settings::TelemetryInit::Settled
+        );
+        // Subsequent runs (e.g. app updates) never change settled state.
+        assert!(!settle_telemetry_defaults_for(&mut s_present, false));
+        assert!(s_present.telemetry_disable_claude);
+
+        let mut s_absent = Settings::default();
+        assert!(settle_telemetry_defaults_for(&mut s_absent, false));
+        assert!(!s_absent.telemetry_disable_claude);
+        assert_eq!(
+            s_absent.telemetry_claude_init,
+            crate::settings::TelemetryInit::AbsentAtInit
+        );
+        // Already settled as AbsentAtInit: must stay false and offer instead of flipping on.
+        assert!(!settle_telemetry_defaults_for(&mut s_absent, true));
+        assert!(!s_absent.telemetry_disable_claude);
+        assert!(s_absent.should_offer_claude_telemetry(true));
+    }
+
+    #[test]
+    fn claude_telemetry_offer_triggers_only_for_new_install_never_on_update_or_after_settle() {
+        let mut s = Settings::default();
+        s.telemetry_disable_claude = false;
+        s.telemetry_claude_init = crate::settings::TelemetryInit::AbsentAtInit;
+        assert!(!s.should_offer_claude_telemetry(false));
+        assert!(s.should_offer_claude_telemetry(true));
+
+        let mut settled = Settings::default();
+        settled.telemetry_disable_claude = false;
+        settled.telemetry_claude_init = crate::settings::TelemetryInit::Settled;
+        assert!(!settled.should_offer_claude_telemetry(true));
+
+        let mut enabled = Settings::default();
+        enabled.telemetry_disable_claude = true;
+        enabled.telemetry_claude_init = crate::settings::TelemetryInit::Settled;
+        assert!(!enabled.should_offer_claude_telemetry(true));
+    }
+
+    #[test]
+    fn settle_vscode_telemetry_defaults_enables_only_when_installed() {
+        let mut s_present = Settings::default();
+        assert!(settle_vscode_telemetry_defaults_for(&mut s_present, true));
+        assert!(s_present.telemetry_disable_vscode);
+        assert_eq!(
+            s_present.telemetry_vscode_init,
+            crate::settings::TelemetryInit::Settled
+        );
+        assert!(!settle_vscode_telemetry_defaults_for(&mut s_present, false));
+        assert!(s_present.telemetry_disable_vscode);
+
+        let mut s_absent = Settings::default();
+        assert!(settle_vscode_telemetry_defaults_for(&mut s_absent, false));
+        assert!(!s_absent.telemetry_disable_vscode);
+        assert_eq!(
+            s_absent.telemetry_vscode_init,
+            crate::settings::TelemetryInit::AbsentAtInit
+        );
+        assert!(!settle_vscode_telemetry_defaults_for(&mut s_absent, true));
+        assert!(!s_absent.telemetry_disable_vscode);
+        assert!(s_absent.should_offer_vscode_telemetry(true));
     }
 }

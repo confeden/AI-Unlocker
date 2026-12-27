@@ -25,6 +25,19 @@ use std::time::Instant;
 
 const FILE_NAME: &str = "settings.json";
 
+/// Settlement state for `telemetry_disable_claude`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryInit {
+    /// Not yet settled on this machine (first run or upgrade from older settings).
+    #[default]
+    Unsettled,
+    /// Settled while the app was not installed; offer in Overview if installed later.
+    AbsentAtInit,
+    /// Settled while installed or after explicit user toggle/dismiss; never re-prompt on updates.
+    Settled,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
@@ -154,6 +167,41 @@ pub struct Settings {
     /// UI color theme preference (`system`, `light`, or `dark`).
     #[serde(default)]
     pub theme: ThemeMode,
+
+    /// Windows PAID only: skip IP_UNICAST_IF pinning and always use the Windows
+    /// routing table for PAID gateway connections (helpful with VPN split
+    /// tunneling or strict kill switches).
+    #[serde(default)]
+    pub paid_system_route: bool,
+
+    /// Linux PAID only: launch Antigravity CLI/Desktop/IDE without `bwrap --unshare-net`,
+    /// routing only Antigravity traffic (`AG_LS_PROXY`) via the per-session PAID proxy so
+    /// child tools (`ssh`, `scp`, `rsync`, `docker`, `localhost`) use host networking directly.
+    #[serde(default)]
+    pub paid_linux_direct_net: bool,
+
+    /// Destinations (IPs, CIDRs, domains, optional `:port`) that bypass the PAID gateway
+    /// and connect directly from the local PAID proxy.
+    #[serde(default)]
+    pub paid_direct_bypass: String,
+
+    /// Family "Отключить телеметрию": Claude (Claude Code + Claude Desktop).
+    #[serde(default)]
+    pub telemetry_disable_claude: bool,
+
+    /// One-time settlement state so telemetry is auto-enabled only for apps that
+    /// were already installed, and newly installed apps get an Overview offer
+    /// without re-triggering on routine updates.
+    #[serde(default)]
+    pub telemetry_claude_init: TelemetryInit,
+
+    /// Family "Отключить телеметрию": VS Code (Stable & Insiders).
+    #[serde(default)]
+    pub telemetry_disable_vscode: bool,
+
+    /// One-time settlement state for `telemetry_disable_vscode`.
+    #[serde(default)]
+    pub telemetry_vscode_init: TelemetryInit,
 }
 
 impl Default for Settings {
@@ -182,6 +230,13 @@ impl Default for Settings {
             own_proxy_enabled: false,
             manual_paths: Vec::new(),
             theme: ThemeMode::System,
+            paid_system_route: false,
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
+            telemetry_disable_claude: false,
+            telemetry_claude_init: TelemetryInit::Unsettled,
+            telemetry_disable_vscode: false,
+            telemetry_vscode_init: TelemetryInit::Unsettled,
         }
     }
 }
@@ -260,6 +315,18 @@ impl Settings {
             self.disabled_providers.push(name.to_string());
         }
     }
+
+    pub fn should_offer_claude_telemetry(&self, claude_installed: bool) -> bool {
+        claude_installed
+            && !self.telemetry_disable_claude
+            && self.telemetry_claude_init == TelemetryInit::AbsentAtInit
+    }
+
+    pub fn should_offer_vscode_telemetry(&self, vscode_installed: bool) -> bool {
+        vscode_installed
+            && !self.telemetry_disable_vscode
+            && self.telemetry_vscode_init == TelemetryInit::AbsentAtInit
+    }
 }
 
 /// What reading the file found. Missing and broken are told apart because they
@@ -299,6 +366,16 @@ fn parse(text: &str) -> Option<Settings> {
         serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     let unrecorded = value.get("patch_declined").is_none();
     let group_unrecorded = value.get("group_proxy").is_none();
+    let tel_init_missing = value.get("telemetry_claude_init").is_none();
+    let tel_explicit_off = value
+        .get("telemetry_disable_claude")
+        .and_then(|v| v.as_bool())
+        == Some(false);
+    let vscode_tel_init_missing = value.get("telemetry_vscode_init").is_none();
+    let vscode_tel_explicit_off = value
+        .get("telemetry_disable_vscode")
+        .and_then(|v| v.as_bool())
+        == Some(false);
     let mut s: Settings = serde_json::from_value(value).ok()?;
     if unrecorded {
         s.patch_declined = !s.client_patch;
@@ -306,6 +383,12 @@ fn parse(text: &str) -> Option<Settings> {
     }
     if group_unrecorded || !s.group_proxy_configured() {
         s.group_proxy = s.group_proxy_configured();
+    }
+    if tel_init_missing && tel_explicit_off {
+        s.telemetry_claude_init = TelemetryInit::Settled;
+    }
+    if vscode_tel_init_missing && vscode_tel_explicit_off {
+        s.telemetry_vscode_init = TelemetryInit::Settled;
     }
     Some(s)
 }
@@ -482,7 +565,20 @@ pub fn group_proxy_enabled() -> bool {
     !crate::paid::antigravity_enabled() && cached().group_proxy_wanted()
 }
 
+/// WSL Gemini has an independent FREE/PAID choice. A PAID Antigravity
+/// selection must not turn off an explicitly enabled FREE licence for it.
+#[cfg(windows)]
+pub(crate) fn wsl_gemini_group_enabled() -> bool {
+    cached().group_proxy_wanted()
+}
+
+pub(crate) fn free_bypass_wanted() -> bool {
+    let c = cached();
+    c.dns || c.local_proxy || c.group_proxy_wanted()
+}
+
 /// The user's own proxy was set after the group code, so it goes first.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn own_proxy_first() -> bool {
     let c = cached();
     c.own_proxy_at > c.group_key_at
@@ -494,6 +590,27 @@ pub fn group_key() -> String {
 
 pub fn debug_route() -> String {
     cached().debug_route.clone()
+}
+
+pub fn paid_system_route() -> bool {
+    cached().paid_system_route
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn paid_linux_direct_net() -> bool {
+    cached().paid_linux_direct_net
+}
+
+pub fn paid_direct_bypass() -> String {
+    cached().paid_direct_bypass.clone()
+}
+
+pub fn telemetry_disable_claude() -> bool {
+    cached().telemetry_disable_claude
+}
+
+pub fn telemetry_disable_vscode() -> bool {
+    cached().telemetry_disable_vscode
 }
 
 
@@ -670,5 +787,125 @@ mod tests {
             let parsed = parse(&json).unwrap();
             assert_eq!(parsed.theme, mode);
         }
+    }
+
+    #[test]
+    fn paid_system_route_defaults_to_false_and_round_trips() {
+        assert!(!Settings::default().paid_system_route);
+        let legacy = parse(r#"{"dns": true}"#).unwrap();
+        assert!(!legacy.paid_system_route);
+
+        let enabled = Settings {
+            paid_system_route: true,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&enabled).unwrap();
+        let parsed = parse(&json).unwrap();
+        assert!(parsed.paid_system_route);
+    }
+
+    #[test]
+    fn paid_network_settings_default_and_round_trip() {
+        let def = Settings::default();
+        assert!(!def.paid_linux_direct_net);
+        assert!(def.paid_direct_bypass.is_empty());
+
+        let legacy = parse(r#"{"dns": true}"#).unwrap();
+        assert!(!legacy.paid_linux_direct_net);
+        assert!(legacy.paid_direct_bypass.is_empty());
+
+        let custom = Settings {
+            paid_linux_direct_net: true,
+            paid_direct_bypass: "203.0.113.10:22 10.20.0.0/16".into(),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        let parsed = parse(&json).unwrap();
+        assert!(parsed.paid_linux_direct_net);
+        assert_eq!(parsed.paid_direct_bypass, "203.0.113.10:22 10.20.0.0/16");
+    }
+
+    #[test]
+    fn telemetry_disable_claude_settles_and_round_trips() {
+        let def = Settings::default();
+        assert!(!def.telemetry_disable_claude);
+        assert_eq!(def.telemetry_claude_init, TelemetryInit::Unsettled);
+
+        let legacy = parse(r#"{"dns": true}"#).unwrap();
+        assert!(!legacy.telemetry_disable_claude);
+        assert_eq!(legacy.telemetry_claude_init, TelemetryInit::Unsettled);
+
+        let legacy_off = parse(r#"{"telemetry_disable_claude": false}"#).unwrap();
+        assert!(!legacy_off.telemetry_disable_claude);
+        assert_eq!(legacy_off.telemetry_claude_init, TelemetryInit::Settled);
+        assert!(!legacy_off.should_offer_claude_telemetry(true));
+
+        let absent = Settings {
+            telemetry_disable_claude: false,
+            telemetry_claude_init: TelemetryInit::AbsentAtInit,
+            ..Settings::default()
+        };
+        assert!(!absent.should_offer_claude_telemetry(false));
+        assert!(absent.should_offer_claude_telemetry(true));
+
+        let settled = Settings {
+            telemetry_disable_claude: false,
+            telemetry_claude_init: TelemetryInit::Settled,
+            ..Settings::default()
+        };
+        assert!(!settled.should_offer_claude_telemetry(true));
+
+        let enabled = Settings {
+            telemetry_disable_claude: true,
+            telemetry_claude_init: TelemetryInit::Settled,
+            ..Settings::default()
+        };
+        assert!(!enabled.should_offer_claude_telemetry(true));
+        let json = serde_json::to_string(&enabled).unwrap();
+        let parsed = parse(&json).unwrap();
+        assert!(parsed.telemetry_disable_claude);
+        assert_eq!(parsed.telemetry_claude_init, TelemetryInit::Settled);
+    }
+
+    #[test]
+    fn telemetry_disable_vscode_settles_and_round_trips() {
+        let def = Settings::default();
+        assert!(!def.telemetry_disable_vscode);
+        assert_eq!(def.telemetry_vscode_init, TelemetryInit::Unsettled);
+
+        let legacy = parse(r#"{"dns": true}"#).unwrap();
+        assert!(!legacy.telemetry_disable_vscode);
+        assert_eq!(legacy.telemetry_vscode_init, TelemetryInit::Unsettled);
+
+        let legacy_off = parse(r#"{"telemetry_disable_vscode": false}"#).unwrap();
+        assert!(!legacy_off.telemetry_disable_vscode);
+        assert_eq!(legacy_off.telemetry_vscode_init, TelemetryInit::Settled);
+        assert!(!legacy_off.should_offer_vscode_telemetry(true));
+
+        let absent = Settings {
+            telemetry_disable_vscode: false,
+            telemetry_vscode_init: TelemetryInit::AbsentAtInit,
+            ..Settings::default()
+        };
+        assert!(!absent.should_offer_vscode_telemetry(false));
+        assert!(absent.should_offer_vscode_telemetry(true));
+
+        let settled = Settings {
+            telemetry_disable_vscode: false,
+            telemetry_vscode_init: TelemetryInit::Settled,
+            ..Settings::default()
+        };
+        assert!(!settled.should_offer_vscode_telemetry(true));
+
+        let enabled = Settings {
+            telemetry_disable_vscode: true,
+            telemetry_vscode_init: TelemetryInit::Settled,
+            ..Settings::default()
+        };
+        assert!(!enabled.should_offer_vscode_telemetry(true));
+        let json = serde_json::to_string(&enabled).unwrap();
+        let parsed = parse(&json).unwrap();
+        assert!(parsed.telemetry_disable_vscode);
+        assert_eq!(parsed.telemetry_vscode_init, TelemetryInit::Settled);
     }
 }

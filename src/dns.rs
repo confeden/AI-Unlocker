@@ -11,7 +11,7 @@ use crate::utils::{bounded_output, no_window, powershell};
 
 // NRPT-based selective DNS routing. Only the exact hostnames that Antigravity
 // actually talks to AND that the upstream resolver actually proxies are routed
-// to xbox-dns.ru; everything else stays on the system default resolver.
+// to the local relay; everything else stays on the system default resolver.
 //
 // The namespaces below were verified against the resolver: each one answers
 // with a proxy address instead of the real Google address. Hosts that the
@@ -63,6 +63,19 @@ const AG_NRPT_CORE: &[&str] = &[
     "cloudcode-pa.googleapis.com",
     "daily-cloudcode-pa.googleapis.com",
     "aicode.googleapis.com",
+];
+
+const GEMINI_NRPT_FREE: &[&str] = &[
+    "gemini.google.com",
+    "gemini.google",
+    "gemini.gstatic.com",
+    "aistudio.google.com",
+    "makersuite.google.com",
+    "alkalimakersuite-pa.clients6.google.com",
+    "aisandbox-pa.googleapis.com",
+    "waa-pa.clients6.google.com",
+    "generativelanguage.googleapis.com",
+    "notebooklm.google.com",
 ];
 
 /// The names an NRPT rule always points at the relay - and therefore the ones
@@ -119,10 +132,11 @@ pub fn flush_client_cache() -> bool {
     // No such export: the whole cache, then. Heavier than needed and not free
     // for the rest of the machine, so it is the fallback and not the first
     // choice.
-    std::process::Command::new("ipconfig")
-        .arg("/flushdns")
+    let mut cmd = std::process::Command::new("ipconfig");
+    cmd.arg("/flushdns")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::utils::no_window(&mut cmd)
         .status()
         .is_ok_and(|s| s.success())
 }
@@ -264,7 +278,6 @@ pub fn remove_dns_nrpt_checked() -> Result<(), String> {
         Some(out) => errors.push(String::from_utf8_lossy(&out.stderr).trim().to_string()),
         None => errors.push("DNS cleanup timed out".into()),
     }
-    if let Err(e) = egress::remove_legacy_routes_checked() { errors.push(e); }
     invalidate_cache();
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
@@ -274,7 +287,6 @@ pub fn remove_dns_nrpt() {
     restore_ipv4_precedence();
     // The pinned addresses only exist to serve these rules, so they go together.
     hosts_pin::remove_entries().ok();
-    egress::remove_legacy_routes();
 
     let cmd = format!(
         "$tags=@({}); Get-DnsClientNrptRule -ErrorAction SilentlyContinue | \
@@ -324,9 +336,13 @@ pub fn is_nrpt_applied() -> bool {
     }
 
     let installed = installed_namespaces();
+    let free_gemini = crate::dns_forwarder::log_dir()
+        .join("free-gemini-enabled")
+        .is_file();
     let applied = AG_NRPT_CORE
         .iter()
-        .all(|ns| installed.iter().any(|i| i == &ns.to_lowercase()));
+        .all(|ns| installed.iter().any(|i| i == &ns.to_lowercase()))
+        && (!free_gemini || installed.iter().any(|i| i == "gemini.google.com"));
 
     if let Ok(mut cache) = NRPT_CACHE.lock() {
         *cache = Some(applied);
@@ -349,7 +365,7 @@ pub fn is_nrpt_applied() -> bool {
 /// this name**. A provider that returns the genuine Google address here is not
 /// a harmless fallback: Windows will occasionally prefer its fast genuine answer
 /// over the relay's and cache it for minutes, and the region error comes back
-/// (measured: xbox-dns leaked genuine for `daily-cloudcode-pa` ~1 query in 8).
+/// (measured: passthrough providers leaked genuine for `daily-cloudcode-pa` ~1 query in 8).
 ///
 /// When nobody substitutes the name (`antigravity-unleash` is genuine
 /// everywhere; `cloudcode-pa` is no longer proxied by anyone), genuine is the
@@ -546,13 +562,18 @@ const PROBE_BUDGET: Duration = Duration::from_secs(25);
 /// milliseconds when they answer at all.
 const HELPER_LIMIT: Duration = Duration::from_secs(15);
 
-/// The DNS/NRPT layer is the last part of the Linux port (kb/patch.md). Until it
-/// lands, the binary/JS patch is what lifts the gate on a permitted exit, and
-/// this reports "not done" so the caller can say so rather than half-running the
-/// Windows path.
+/// System NRPT rules are Windows-only; on macOS and Linux the local proxy
+/// service (`ag_proxy`) resolves gate hosts directly via its DoH/DoT pool.
 #[cfg(not(target_os = "windows"))]
 pub fn setup_dns_nrpt() -> Result<DnsOutcome, String> {
-    Err("DNS-слой на Linux пока не портирован".to_string())
+    #[cfg(target_os = "macos")]
+    {
+        Err("Системные правила DNS (NRPT) на macOS не используются".to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Системные правила DNS (NRPT) на Linux не используются".to_string())
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -577,15 +598,21 @@ pub fn setup_dns_nrpt() -> Result<DnsOutcome, String> {
     // doing when the rules went in.
     let (_, client) = egress::vpn_verdict(egress.as_ref());
 
-    let namespaces: Vec<&str> = AG_NRPT_CORE.to_vec();
+    let mut namespaces: Vec<&str> = AG_NRPT_CORE.to_vec();
+    if crate::dns_forwarder::log_dir()
+        .join("free-gemini-enabled")
+        .is_file()
+    {
+        namespaces.extend_from_slice(GEMINI_NRPT_FREE);
+    }
 
     // Before ours go in: a leftover rule from another tool on the same name wins
     // silently and would make everything below pointless for that name.
     let taken_over = take_over_conflicting_rules(&namespaces);
 
     // Each name gets its own rule with its own nameserver list, because which
-    // providers substitute a name differs per name (only geohide proxies
-    // `daily-cloudcode-pa`; xbox-dns and comss return genuine Google for it).
+    // providers substitute a name differs per name (some providers return
+    // genuine Google for `daily-cloudcode-pa`).
     // The probe leaves through the ISP interface so a tunnel does not hide the
     // substitution.
     let probe_if = egress.as_ref().map(|e| e.if_index).unwrap_or(0);
@@ -942,7 +969,7 @@ mod tests {
         );
         assert!(servers.iter().any(|s| s == geohide));
         // The genuine-returning providers must NOT be in this name's fallback.
-        for other in ["111.88.96.50", "83.220.169.155"] {
+        for other in ["198.51.100.50", "83.220.169.155"] {
             assert!(
                 !servers.iter().any(|s| s == other),
                 "a non-substituting provider leaked into the fallback: {:?}",

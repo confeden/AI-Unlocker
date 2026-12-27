@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 /// The refusal, as the language server logs it. Matched ASCII-case-insensitively
@@ -51,6 +51,23 @@ const REGION_400: &str = "user location is not supported";
 /// kept the route that had just been refused. The JSON form is matched, once per
 /// refusal: the same word is repeated in the `API Error:` line after it.
 const REGION_403: &str = "\"reason\": \"unsupported_location\"";
+
+/// `aicode_fallback.go` (`fetch_config`) returns 403 PERMISSION_DENIED with
+/// "Your location is not eligible for this service at this time" when
+/// Antigravity contacts Google outside the bypass (e.g. via WSL backend).
+const REGION_403_AICODE: &str = "your location is not eligible for this service";
+
+const INDIVIDUAL_ACCOUNT: &[u8] =
+    b"your current account is not eligible for gemini code assist for individuals";
+const ACCOUNT_LOCATION: &[u8] = b"not currently available in your location";
+const UNIFIED_NO_PLANS: &[u8] = b"plans of the unified session: 0 listed;";
+const PERSONAL_LOOKUP_CLEAN: &[u8] = b"(err=<nil>, refusal=\"\", shown=false)";
+const BUSINESS_LOOKUP_CLEAN: &[u8] = b"(err=<nil>, shown=false)";
+const WORKSPACE_TRUE: &[u8] = b"workspace: true";
+const NO_PAID_TIER: &[u8] = b"loadcodeassist response has no paid tier";
+pub const ACCOUNT_LOCATION_RECENT: Duration = Duration::from_secs(20 * 60);
+pub const ACCOUNT_LOCATION_NOTICE: &str =
+    "Google отклонил вход в Antigravity: доступ для личных аккаунтов в текущем регионе ограничен";
 
 /// A model answer, as the language server logs it: the generation call and the
 /// id of the response it got back, on one line. Both halves: `loadCodeAssist`
@@ -70,9 +87,42 @@ const OVERLOAD_503: &str = "unavailable (code 503)";
 /// server overload.
 const OVERLOAD_429: &str = "resource_exhausted (code 429)";
 const OVERLOAD_TRAFFIC: &str = "experiencing high traffic";
+/// Google blocked the turn or action via its safety / prohibited-content policy
+/// (`FINISH_REASON_PROHIBITED_CONTENT`, `The response was blocked by content safety
+/// filters.`, etc.). The request reached Google and is not an Unlocker or PAID failure.
+const SAFETY_MARKERS: &[&str] = &[
+    "blocked by content safety filters",
+    "flagged as potentially unsafe",
+    "finish_reason_prohibited_content",
+    "finish_reason_generated_content_safety",
+    "finish_reason_generated_content_prohibited",
+    "finish_reason_generated_audio_safety",
+    "finish_reason_generated_image_safety",
+    "finish_reason_generated_video_safety",
+    "finish_reason_generated_content_blocklist",
+    "finish_reason_blocklist",
+    "finish_reason_input_minor_safety",
+    "finish_reason_output_minor_safety",
+    "finish_reason_input_identifiable_person_safety",
+    "finish_reason_input_speech_safety",
+    "finish_reason_output_audio_safety",
+    "finish_reason_image_prohibited_input_content",
+    "finish_reason_image_recitation",
+    "granular_finish_reason_blocklist",
+    "granular_finish_reason_recitation",
+    "\"finishreason\": \"safety\"",
+    "\"finishreason\": \"prohibited_content\"",
+    "\"finishreason\": \"blocklist\"",
+    "\"blockreason\": \"safety\"",
+    "\"blockreason\": \"prohibited_content\"",
+];
 /// Google's own fault, not a capacity one: `INTERNAL (code 500)`. Counted for
 /// the report only - the card does not tell anyone to pick another model for it.
 const SERVER_500: &str = "internal (code 500)";
+/// Google's backend returned `NOT_FOUND (code 404): Requested entity was not found.`
+/// (e.g. transient shard/cache/model miss on `daily-cloudcode-pa`, G109).
+/// Distinct from proxy `CONNECT 404` (which never carries Google's RPC status).
+const NOT_FOUND_404: &str = "not_found (code 404)";
 const OVERLOAD_MODEL: &[u8] = b"for model ";
 
 /// The account's credentials stopped being accepted: `UNAUTHENTICATED (code
@@ -107,10 +157,14 @@ const MAX_PRODUCTS: usize = 8;
 /// Where each watched file was read up to.
 static OFFSETS: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
 
-/// The gate host each file last named in a `URL:` line, carried across passes:
-/// a refusal line names no host, and the call it refused was logged in an
-/// earlier chunk more often than not.
-static LAST_HOST: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+#[derive(Default)]
+struct LogContext {
+    host: Option<String>,
+    /// The pretty-printed error can be split across reads between its message and reason.
+    account_location_body: bool,
+}
+
+static LOG_CONTEXT: Mutex<Option<HashMap<PathBuf, LogContext>>> = Mutex::new(None);
 
 /// Whether the first pass has run. Files found on it hold history and are taken
 /// from their end; a file that *appears* later is a new session - an IDE launch,
@@ -129,6 +183,9 @@ pub struct Tally {
     /// How long ago the newest refusal was stamped. `None` when there was none,
     /// or its stamp could not be placed against the clock.
     pub refused_ago: Option<Duration>,
+    pub account_location: usize,
+    /// Account-location JSON reasons included in `refusals` for route attribution.
+    pub account_location_refusals: usize,
     /// Model answers: one line per answer that started streaming.
     pub answers: usize,
     pub answered_ago: Option<Duration>,
@@ -142,17 +199,30 @@ pub struct Tally {
     pub drops: usize,
     pub dropped_ago: Option<Duration>,
     pub dropped_host: Option<String>,
+    /// Direct socket attempts blocked by Windows WFP (error 10013 / WSAEACCES).
+    pub direct_blocked_10013: usize,
+    pub direct_blocked_ago: Option<Duration>,
+    /// Antigravity tried to reach a third-party local endpoint on port 8047.
+    pub third_party_8047: usize,
+    pub third_party_8047_ago: Option<Duration>,
 }
 
 impl Tally {
     pub fn is_empty(&self) -> bool {
-        self.refusals == 0 && self.answers == 0 && self.drops == 0
+        self.refusals == 0
+            && self.account_location == 0
+            && self.answers == 0
+            && self.drops == 0
+            && self.direct_blocked_10013 == 0
+            && self.third_party_8047 == 0
     }
 
     fn add(&mut self, other: Tally) {
         self.refusals += other.refusals;
         self.answers += other.answers;
         self.drops += other.drops;
+        self.direct_blocked_10013 += other.direct_blocked_10013;
+        self.third_party_8047 += other.third_party_8047;
         if other.dropped_ago.is_some()
             && newer(self.dropped_ago, other.dropped_ago) == other.dropped_ago
         {
@@ -161,6 +231,8 @@ impl Tally {
             self.dropped_host = other.dropped_host.clone();
         }
         self.dropped_ago = newer(self.dropped_ago, other.dropped_ago);
+        self.direct_blocked_ago = newer(self.direct_blocked_ago, other.direct_blocked_ago);
+        self.third_party_8047_ago = newer(self.third_party_8047_ago, other.third_party_8047_ago);
         // The host goes with whichever event is newer - an unplaceable one
         // (no age) never displaces a placed one.
         if other.refused_ago.is_some()
@@ -200,7 +272,10 @@ pub fn poll() -> Vec<(PathBuf, Tally)> {
     let offsets = guard.get_or_insert_with(HashMap::new);
     let now = crate::utils::local_clock();
     let started = FIRST_PASS_DONE.swap(true, std::sync::atomic::Ordering::Relaxed);
-    let mut hosts = LAST_HOST.lock().ok();
+    let Ok(mut contexts) = LOG_CONTEXT.lock() else {
+        return out;
+    };
+    let contexts = contexts.get_or_insert_with(HashMap::new);
     for path in candidate_logs() {
         let first_sight = !offsets.contains_key(&path);
         // A file new since the first pass is read from its start (see above).
@@ -208,14 +283,8 @@ pub fn poll() -> Vec<(PathBuf, Tally)> {
             None if started => Some(0),
             other => other,
         };
-        let mut last_host = hosts
-            .as_mut()
-            .and_then(|h| h.get_or_insert_with(HashMap::new).get(&path).cloned());
-        let (next, tally) = scan(&path, from, now, &mut last_host);
-        if let (Some(h), Some(host)) = (hosts.as_mut(), last_host) {
-            h.get_or_insert_with(HashMap::new)
-                .insert(path.clone(), host);
-        }
+        let context = contexts.entry(path.clone()).or_default();
+        let (next, tally) = scan(&path, from, now, context);
         offsets.insert(path.clone(), next);
         if (!first_sight || started) && !tally.is_empty() {
             out.push((path, tally));
@@ -234,7 +303,7 @@ fn scan(
     path: &Path,
     from: Option<u64>,
     now: Option<crate::utils::LocalClock>,
-    last_host: &mut Option<String>,
+    context: &mut LogContext,
 ) -> (u64, Tally) {
     let Ok(len) = fs::metadata(path).map(|m| m.len()) else {
         return (from.unwrap_or(0), Tally::default());
@@ -244,12 +313,16 @@ fn scan(
         return (len, Tally::default());
     };
     // Shrunk means rotated or restarted, and everything in it is new.
+    if len < from {
+        *context = LogContext::default();
+    }
     let mut start = if len < from { 0 } else { from };
     if len == start {
         return (len, Tally::default());
     }
     if len - start > MAX_READ {
         start = len - MAX_READ;
+        context.account_location_body = false;
     }
     let Ok(mut f) = File::open(path) else {
         return (from, Tally::default());
@@ -270,7 +343,7 @@ fn scan(
         return (start, Tally::default());
     };
     let complete = &buf[..=last_nl];
-    (start + last_nl as u64 + 1, tally(complete, now, last_host))
+    (start + last_nl as u64 + 1, tally(complete, now, context))
 }
 
 /// Refusals and answers in a stretch of complete lines, with the newest of each
@@ -278,18 +351,36 @@ fn scan(
 fn tally(
     chunk: &[u8],
     now: Option<crate::utils::LocalClock>,
-    last_host: &mut Option<String>,
+    context: &mut LogContext,
 ) -> Tally {
     let mut out = Tally::default();
     for line in chunk.split(|b| *b == b'\n') {
         let named = url_host(line);
         if named.is_some() {
-            *last_host = named.clone();
+            context.host = named.clone();
+        }
+        if context.account_location_body
+            && parse_stamp(&String::from_utf8_lossy(line)).is_some()
+        {
+            context.account_location_body = false;
+        }
+        if contains_ci(line, b"\"message\":") {
+            context.account_location_body = is_account_location_message(line);
+        }
+        if is_no_subscription_error(line) {
+            out.account_location += 1;
+            continue;
         }
         let refusals = count_refusals(line);
+        if context.account_location_body && contains_ci(line, REGION_403.as_bytes()) {
+            context.account_location_body = false;
+            out.account_location_refusals += refusals;
+        }
         let answered = is_answer(line);
         let dropped = is_stream_drop(line);
-        if refusals == 0 && !answered && !dropped {
+        let direct_blocked = is_direct_blocked_10013(line);
+        let third_party_8047 = is_third_party_8047(line);
+        if refusals == 0 && !answered && !dropped && !direct_blocked && !third_party_8047 {
             continue;
         }
         let ago = now.and_then(|now| {
@@ -302,7 +393,7 @@ fn tally(
             out.add(Tally {
                 refusals,
                 refused_ago: ago,
-                refused_host: last_host.clone(),
+                refused_host: context.host.clone(),
                 ..Tally::default()
             });
         }
@@ -310,7 +401,7 @@ fn tally(
             out.add(Tally {
                 drops: 1,
                 dropped_ago: ago,
-                dropped_host: last_host.clone(),
+                dropped_host: context.host.clone(),
                 ..Tally::default()
             });
         }
@@ -318,7 +409,21 @@ fn tally(
             out.add(Tally {
                 answers: 1,
                 answered_ago: ago,
-                answered_host: named.or_else(|| last_host.clone()),
+                answered_host: named.or_else(|| context.host.clone()),
+                ..Tally::default()
+            });
+        }
+        if direct_blocked {
+            out.add(Tally {
+                direct_blocked_10013: 1,
+                direct_blocked_ago: ago,
+                ..Tally::default()
+            });
+        }
+        if third_party_8047 {
+            out.add(Tally {
+                third_party_8047: 1,
+                third_party_8047_ago: ago,
                 ..Tally::default()
             });
         }
@@ -338,6 +443,42 @@ fn url_host(line: &[u8]) -> Option<String> {
         .unwrap_or(rest.len());
     let host = String::from_utf8_lossy(&rest[..end]).to_ascii_lowercase();
     crate::proxy::is_gate_host(&host).then_some(host)
+}
+
+/// Whether a line is a direct `dial tcp` rejected locally by Windows WFP (WSAEACCES / 10013).
+fn is_direct_blocked_10013(line: &[u8]) -> bool {
+    if !contains_ci(line, b"dial tcp ") || contains_ci(line, b"proxyconnect") {
+        return false;
+    }
+    const MARKERS_10013: &[&str] = &[
+        "forbidden by its access permissions",
+        "запрещенным правами доступа",
+        "запрещённым правами доступа",
+        "попытка доступа к сокету",
+        "10013",
+    ];
+    contains_ci(line, b"connectex:")
+        && MARKERS_10013
+            .iter()
+            .any(|needle| contains_ci(line, needle.as_bytes()))
+}
+
+/// Whether a line shows Antigravity calling a third-party local endpoint on
+/// port 8047 (leftover proxy/unlocker breaking CloudCode/Antigravity).
+fn is_third_party_8047(line: &[u8]) -> bool {
+    if contains_ci(line, b"proxyconnect") {
+        return false;
+    }
+    let port_8047 = contains_ci(line, b"127.0.0.1:8047") || contains_ci(line, b"localhost:8047");
+    port_8047
+        && (contains_ci(line, b"v1internal")
+            || contains_ci(line, b"dial tcp ")
+            || contains_ci(line, b"connectex:")
+            || contains_ci(line, b"loadcodeassist")
+            || contains_ci(line, b"streamgeneratecontent")
+            || contains_ci(line, b"fetchavailablemodels")
+            || contains_ci(line, b"onboarduser")
+            || contains_ci(line, b"actively refused"))
 }
 
 /// Whether a line is one failed generation attempt the connection died under.
@@ -362,11 +503,35 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
             .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+fn is_account_location_message(line: &[u8]) -> bool {
+    contains_ci(line, INDIVIDUAL_ACCOUNT) && contains_ci(line, ACCOUNT_LOCATION)
+}
+
+fn is_no_plan_error(line: &[u8]) -> bool {
+    if contains_ci(line, NO_PAID_TIER) {
+        return true;
+    }
+    contains_ci(line, UNIFIED_NO_PLANS)
+        && contains_ci(line, PERSONAL_LOOKUP_CLEAN)
+        && !(contains_ci(line, WORKSPACE_TRUE) && !contains_ci(line, BUSINESS_LOOKUP_CLEAN))
+}
+
+fn is_no_subscription_error(line: &[u8]) -> bool {
+    is_account_location_error(line) || is_no_plan_error(line)
+}
+
+fn is_account_location_error(line: &[u8]) -> bool {
+    // The stamped API Error repeats the JSON body on one line.
+    contains_ci(line, b"api error: {error:{message:")
+        && is_account_location_message(line)
+        && contains_ci(line, b"reason:unsupported_location")
+}
+
 /// Occurrences of the refusal in a chunk of log, case-insensitively. Byte-wise,
 /// because the log is a stream of glog lines that a partial last line may cut
 /// anywhere, and a UTF-8 boundary is not something worth failing on.
 fn count_refusals(buf: &[u8]) -> usize {
-    [REGION_400, REGION_403]
+    [REGION_400, REGION_403, REGION_403_AICODE]
         .iter()
         .map(|n| count_needle(buf, n.as_bytes()))
         .sum()
@@ -536,16 +701,32 @@ const CLOCK_SLACK: u32 = 5;
 /// can compute is not one to guess at.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn newest_refusal(paths: &[PathBuf], within: Duration) -> Option<Sighting> {
+    newest_refusal_at(paths, within, crate::utils::local_clock()?)
+}
+
+fn newest_refusal_at(
+    paths: &[PathBuf],
+    within: Duration,
+    now: crate::utils::LocalClock,
+) -> Option<Sighting> {
     // Occurrences, not lines: one line can carry more than one, and
     // `Episode.count` on the relay's side counts them the same way.
-    newest_matching(paths, within, |line| count_refusals(line.as_bytes()))
+    newest_matching(paths, within, now, |line| count_refusals(line.as_bytes()))
 }
 
 /// The newest model answer any client log carries inside `within`, and how many
 /// there are. The window's proof that the bypass works right now.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn newest_answer(paths: &[PathBuf], within: Duration) -> Option<Sighting> {
-    newest_matching(paths, within, |line| is_answer(line.as_bytes()) as usize)
+    newest_answer_at(paths, within, crate::utils::local_clock()?)
+}
+
+fn newest_answer_at(
+    paths: &[PathBuf],
+    within: Duration,
+    now: crate::utils::LocalClock,
+) -> Option<Sighting> {
+    newest_matching(paths, within, now, |line| is_answer(line.as_bytes()) as usize)
 }
 
 /// Everything the window asks of the logs, in one read of each tail.
@@ -557,27 +738,38 @@ pub struct History {
     pub refused: Option<Sighting>,
     /// The newest model answer inside `horizon`, and how many.
     pub answered: Option<Sighting>,
+    /// Wall-clock `second_of_day` parsed directly from the newest `answered` log line.
+    pub answered_stamp: Option<u32>,
     /// Model generation requests whose connections closed inside `horizon`.
     pub dropped: Option<Sighting>,
     /// The newest account-verification demand inside `horizon`.
     pub verify: Option<Verification>,
-    /// Google out of capacity for the chosen model (503) inside `recent`.
+    /// Latest Google request rejection inside `recent`, separate from region refusals.
     pub overloaded: Option<Overload>,
     /// The account's credentials refused (401) inside `recent`.
     pub unauthorized: Option<Sighting>,
-    /// Every Google-side failure (503, 429, 500, "high traffic") inside
+    /// Sign-in refused for the individual account's location.
+    pub account_location: Option<Sighting>,
+    /// Every Google-side failure (503, 429, 500, 404, "high traffic") inside
     /// `horizon`: the newest and how many. The report's 12 h line; `overloaded`
     /// is the ten-minute one the card is drawn from.
     pub server_errors: Option<Sighting>,
+    /// Direct socket blocked locally by Windows WFP (error 10013) inside `recent`.
+    pub direct_blocked_10013: Option<Sighting>,
+    /// Third-party local endpoint/proxy on port 8047 inside `recent`.
+    pub third_party_8047: Option<Sighting>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverloadKind {
     Capacity,
     Quota,
+    MessageTooLarge { bytes: u64, limit_mb: String },
+    Safety,
+    NotFound404,
 }
 
-/// The newest 503 "no capacity" or 429 token/credit exhaustion a client log carries.
+/// The newest non-regional request rejection a client log carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Overload {
     pub ago: Duration,
@@ -587,7 +779,22 @@ pub struct Overload {
     pub model: String,
 }
 
-/// Classifies a line where Google rejected the request due to capacity or quota.
+/// Both the inline LS error and the JSON body carry the same size diagnostic.
+/// HTTP 400 and FAILED_PRECONDITION alone also occur for region refusals.
+fn message_size_error(line: &[u8]) -> Option<OverloadKind> {
+    static SIZE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(
+            r"(?i-u)\bmessage size \(([0-9]+) bytes\) exceeds ([0-9]{1,10}(?:\.[0-9]{1,6})?)\s*MB limit\b",
+        )
+        .expect("valid message size pattern")
+    });
+    let captures = SIZE.captures(line)?;
+    Some(OverloadKind::MessageTooLarge {
+        bytes: std::str::from_utf8(&captures[1]).ok()?.parse().ok()?,
+        limit_mb: std::str::from_utf8(&captures[2]).ok()?.to_owned(),
+    })
+}
+
 fn overload_kind(line: &[u8]) -> Option<OverloadKind> {
     if [OVERLOAD_503, OVERLOAD_TRAFFIC]
         .iter()
@@ -596,6 +803,15 @@ fn overload_kind(line: &[u8]) -> Option<OverloadKind> {
         Some(OverloadKind::Capacity)
     } else if contains_ci(line, OVERLOAD_429.as_bytes()) {
         Some(OverloadKind::Quota)
+    } else if let Some(size) = message_size_error(line) {
+        Some(size)
+    } else if SAFETY_MARKERS
+        .iter()
+        .any(|n| contains_ci(line, n.as_bytes()))
+    {
+        Some(OverloadKind::Safety)
+    } else if contains_ci(line, NOT_FOUND_404.as_bytes()) {
+        Some(OverloadKind::NotFound404)
     } else {
         None
     }
@@ -622,6 +838,15 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
     let Some(now) = crate::utils::local_clock() else {
         return History::default();
     };
+    history_at(paths, recent, horizon, now)
+}
+
+fn history_at(
+    paths: &[PathBuf],
+    recent: Duration,
+    horizon: Duration,
+    now: crate::utils::LocalClock,
+) -> History {
     let mut out = History::default();
     let bump = |slot: &mut Option<Sighting>, ago: Duration, hits: usize| {
         *slot = Some(match *slot {
@@ -641,13 +866,36 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             let answered = is_answer(line.as_bytes());
             let dropped = is_stream_drop(line.as_bytes());
             let overload = overload_kind(line.as_bytes());
-            let server_error =
-                overload.is_some() || contains_ci(line.as_bytes(), SERVER_500.as_bytes());
+            let server_error = matches!(
+                overload,
+                Some(OverloadKind::Capacity | OverloadKind::Quota | OverloadKind::NotFound404)
+            ) || contains_ci(line.as_bytes(), SERVER_500.as_bytes());
             let unauthorized = contains_ci(line.as_bytes(), UNAUTH_401.as_bytes());
-            if refusals == 0 && !answered && !dropped && !server_error && !unauthorized {
+            let account_location = is_no_subscription_error(line.as_bytes());
+            let direct_blocked = is_direct_blocked_10013(line.as_bytes());
+            let third_party_8047 = is_third_party_8047(line.as_bytes());
+            if refusals == 0
+                && !answered
+                && !dropped
+                && overload.is_none()
+                && !server_error
+                && !unauthorized
+                && !account_location
+                && !direct_blocked
+                && !third_party_8047
+            {
                 continue;
             }
-            let Some(ago) = parse_stamp(line).and_then(|at| age_secs(at, now)) else {
+            // Pretty-printed JSON has a stamp only on the entry's opening line.
+            let stamp = if matches!(overload, Some(OverloadKind::MessageTooLarge { .. })) {
+                stamp_before(&text, line.as_ptr().addr() - text.as_ptr().addr())
+            } else {
+                parse_stamp(line)
+            };
+            let Some(stamp) = stamp else {
+                continue;
+            };
+            let Some(ago) = age_secs(stamp, now) else {
                 continue;
             };
             let ago = Duration::from_secs(ago as u64);
@@ -660,10 +908,10 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             if let Some(kind) = overload {
                 if ago <= recent {
                     let newest = out.overloaded.as_ref().is_none_or(|o| ago <= o.ago);
-                    let o = out.overloaded.get_or_insert(Overload {
+                    let o = out.overloaded.get_or_insert_with(|| Overload {
                         ago,
                         count: 0,
-                        kind,
+                        kind: kind.clone(),
                         model: String::new(),
                     });
                     o.count += 1;
@@ -681,6 +929,9 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             if unauthorized && ago <= recent {
                 bump(&mut out.unauthorized, ago, 1);
             }
+            if account_location && ago <= ACCOUNT_LOCATION_RECENT {
+                bump(&mut out.account_location, ago, 1);
+            }
             if refusals > 0 {
                 bump(&mut out.refused, ago, refusals);
                 if ago <= recent {
@@ -688,10 +939,19 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
                 }
             }
             if answered {
+                if out.answered.is_none_or(|s| ago <= s.ago) {
+                    out.answered_stamp = Some(stamp.2);
+                }
                 bump(&mut out.answered, ago, 1);
             }
             if dropped {
                 bump(&mut out.dropped, ago, 1);
+            }
+            if direct_blocked && ago <= recent {
+                bump(&mut out.direct_blocked_10013, ago, 1);
+            }
+            if third_party_8047 && ago <= recent {
+                bump(&mut out.third_party_8047, ago, 1);
             }
         }
         if let Some(v) = newest_verification(&text, now, horizon) {
@@ -706,9 +966,9 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
 fn newest_matching(
     paths: &[PathBuf],
     within: Duration,
+    now: crate::utils::LocalClock,
     hits_in: impl Fn(&str) -> usize,
 ) -> Option<Sighting> {
-    let now = crate::utils::local_clock()?;
     let mut newest: Option<Duration> = None;
     let mut count = 0usize;
     for path in paths {
@@ -724,7 +984,10 @@ fn newest_matching(
             // one some future build writes differently. Either way it cannot be
             // placed in time, and an unplaceable refusal is not evidence of
             // anything happening *now*.
-            let Some(ago) = parse_stamp(line).and_then(|at| age_secs(at, now)) else {
+            let Some(stamp) = parse_stamp(line) else {
+                continue;
+            };
+            let Some(ago) = age_secs(stamp, now) else {
                 continue;
             };
             let ago = Duration::from_secs(ago as u64);
@@ -1160,8 +1423,111 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
         assert_eq!(count_refusals(b""), 0);
     }
 
+    #[test]
+    fn counts_aicode_fallback_403_region_refusal() {
+        let line = b"ERROR: logging before google.Init: W1212 00:30:49.893998    1528 aicode_fallback.go:117] AICode request for fetch_config failed (failed to make AI Code FetchConfig request: PERMISSION_DENIED (code 403): Your location is not eligible for this service at this time)";
+        assert_eq!(count_refusals(line), 1);
+    }
+
+    #[test]
+    fn account_location_error_is_distinct_from_the_region_gate() {
+        let mut context = LogContext::default();
+        let message = "Your current account is not eligible for Gemini Code Assist for individuals because it is not currently available in your location.";
+        let body = format!("    \"message\": \"{message}\",\n");
+        let reason = "        \"reason\": \"UNSUPPORTED_LOCATION\",\n";
+        let parsed = format!(
+            "E1204 02:59:28.546543 1136 error_parsing.go:93] API Error: {{Error:{{Message:{message} Details:[{{Reason:UNSUPPORTED_LOCATION}}]}}}}\n"
+        );
+        assert!(tally(body.as_bytes(), None, &mut context).is_empty());
+        let body_hits = tally(reason.as_bytes(), None, &mut context);
+        assert_eq!(body_hits.refusals, 1);
+        assert_eq!(body_hits.account_location_refusals, 1);
+        assert_eq!(body_hits.account_location, 0);
+
+        let chunk = format!("{parsed}{REFUSAL}");
+        let hits = tally(chunk.as_bytes(), None, &mut context);
+        assert_eq!(hits.account_location, 1);
+        assert_eq!(hits.refusals, 1);
+        assert_eq!(tally(reason.as_bytes(), None, &mut context).refusals, 1);
+        assert!(!is_account_location_error(b"Gemini Code Assist for individuals"));
+    }
+
+    #[test]
+    fn unified_no_plans_and_no_paid_tier_trigger_account_location() {
+        let Some(now) = crate::utils::local_clock() else {
+            return;
+        };
+        let stamp = if now.second_of_day >= 30 {
+            let sod = now.second_of_day - 30;
+            format!(
+                "I{:02}{:02} {:02}:{:02}:{:02}.000000 1234",
+                now.month,
+                now.day,
+                sod / 3600,
+                (sod / 60) % 60,
+                sod % 60
+            )
+        } else {
+            format!("I{:02}{:02} 00:00:00.000000 1234", now.month, now.day)
+        };
+
+        let unified_line = format!(
+            "{stamp} unified_plans.go:100] Plans of the unified session: 0 listed; \
+             personal lookup done (err=<nil>, refusal=\"\", shown=false), \
+             business lookup skipped (err=<nil>, shown=false); account known: true (by CCPA: true), \
+             Workspace: false, entitlementOverride: false, preserveFreeTier: false\n"
+        );
+        let no_paid_tier_line = format!(
+            "{stamp} auth_provider.go:200] [AuthProvider] ResolveAuthMode: error getting entitlement: \
+             LoadCodeAssist response has no paid tier\n"
+        );
+
+        let mut context = LogContext::default();
+        let unified_hits = tally(unified_line.as_bytes(), None, &mut context);
+        assert_eq!(unified_hits.account_location, 1);
+        assert_eq!(unified_hits.refusals, 0);
+
+        let paid_tier_hits = tally(no_paid_tier_line.as_bytes(), None, &mut context);
+        assert_eq!(paid_tier_hits.account_location, 1);
+        assert_eq!(paid_tier_hits.refusals, 0);
+
+        let unified_path = temp_log("unified_no_plans");
+        append(&unified_path, &unified_line);
+        let h_unified = history(
+            std::slice::from_ref(&unified_path),
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+        );
+        assert!(h_unified.account_location.is_some());
+        assert!(h_unified.refused.is_none());
+        let _ = fs::remove_file(unified_path);
+
+        let paid_path = temp_log("no_paid_tier");
+        append(&paid_path, &no_paid_tier_line);
+        let h_paid = history(
+            std::slice::from_ref(&paid_path),
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+        );
+        assert!(h_paid.account_location.is_some());
+        assert!(h_paid.refused.is_none());
+        let _ = fs::remove_file(paid_path);
+
+        let negative_cases = [
+            "Plans of the unified session: 1 listed; personal lookup done (err=<nil>, refusal=\"\", shown=false), business lookup skipped (err=<nil>, shown=false); Workspace: false",
+            "Plans of the unified session: 0 listed; personal lookup failed (err=Post \"https://cloudcode-pa.googleapis.com\": EOF, refusal=\"\", shown=false), business lookup skipped (err=<nil>, shown=false); Workspace: false",
+            "Plans of the unified session: 0 listed; personal lookup done (err=<nil>, refusal=\"UNSUPPORTED_LOCATION\", shown=false), business lookup skipped (err=<nil>, shown=false); Workspace: false",
+            "Plans of the unified session: 0 listed; personal lookup skipped (err=<nil>, refusal=\"\", shown=false), business lookup failed (err=context deadline exceeded, shown=false); account known: true (by CCPA: false), Workspace: true, entitlementOverride: false, preserveFreeTier: false",
+        ];
+        for case in negative_cases {
+            let line = format!("{stamp} unified_plans.go:100] {case}\n");
+            let hits = tally(line.as_bytes(), None, &mut LogContext::default());
+            assert_eq!(hits.account_location, 0, "unexpected match for {case}");
+        }
+    }
+
     fn refusals_in(path: &Path, from: Option<u64>) -> (u64, usize) {
-        let (off, t) = scan(path, from, None, &mut None);
+        let (off, t) = scan(path, from, None, &mut LogContext::default());
         (off, t.refusals)
     }
 
@@ -1241,11 +1607,11 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
         assert!(parse_stamp(DESKTOP_OK).is_some());
         assert!(parse_stamp(CLI_OK).is_some());
 
-        let mut host = None;
+        let mut context = LogContext::default();
         let t = tally(
             format!("{DESKTOP_OK}\n{LOAD}\n{REFUSAL}{CLI_OK}\n").as_bytes(),
             Some(clock(9, 18, 18, 57, 0)),
-            &mut host,
+            &mut context,
         );
         assert_eq!(t.answers, 2);
         assert_eq!(t.refusals, 1);
@@ -1263,7 +1629,10 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
             t.refused_host.as_deref(),
             Some("daily-cloudcode-pa.googleapis.com")
         );
-        assert_eq!(host.as_deref(), Some("daily-cloudcode-pa.googleapis.com"));
+        assert_eq!(
+            context.host.as_deref(),
+            Some("daily-cloudcode-pa.googleapis.com")
+        );
         // A URL line for some other host is not a gate host and changes nothing.
         assert_eq!(
             url_host(b"I0918 x] URL: https://oauth2.googleapis.com/token"),
@@ -1341,12 +1710,8 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
     /// it replaced, window by window.
     #[test]
     fn one_pass_history_matches_the_single_questions() {
-        let Some(now) = crate::utils::local_clock() else {
-            return;
-        };
-        if now.second_of_day < 3600 {
-            return;
-        }
+        // All four reads must use the same second, even across a clock tick.
+        let now = clock(9, 25, 12, 0, 0);
         let stamp = |back: u32, level: char| {
             let sod = now.second_of_day - back;
             format!(
@@ -1400,13 +1765,13 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
             ),
         );
         let files = [path.clone()];
-        let h = history(&files, Duration::from_secs(600), Duration::from_secs(3600));
-        assert_eq!(
-            h.refused_recent,
-            newest_refusal(&files, Duration::from_secs(600))
-        );
-        assert_eq!(h.refused, newest_refusal(&files, Duration::from_secs(3600)));
-        assert_eq!(h.answered, newest_answer(&files, Duration::from_secs(3600)));
+        let recent = Duration::from_secs(600);
+        let horizon = Duration::from_secs(3600);
+        let h = history_at(&files, recent, horizon, now);
+        assert_eq!(h.refused_recent, newest_refusal_at(&files, recent, now));
+        assert_eq!(h.refused, newest_refusal_at(&files, horizon, now));
+        assert_eq!(h.answered, newest_answer_at(&files, horizon, now));
+        assert_eq!(h.answered.unwrap().ago, Duration::from_secs(900));
         assert_eq!(h.refused_recent.map(|s| s.count), Some(2));
         assert_eq!(h.refused.map(|s| s.count), Some(3));
         assert_eq!(h.answered.map(|s| s.count), Some(1));
@@ -1706,10 +2071,119 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
             overload_kind(b"Run: attempt 1 failed (INTERNAL (code 500): Internal error encountered.)"),
             None
         );
+        assert_eq!(
+            overload_kind(b"The response was blocked by content safety filters."),
+            Some(OverloadKind::Safety)
+        );
+        assert_eq!(
+            overload_kind(b"stream ended with FINISH_REASON_PROHIBITED_CONTENT"),
+            Some(OverloadKind::Safety)
+        );
+        assert_eq!(
+            overload_kind(b"This action has been flagged as potentially unsafe."),
+            Some(OverloadKind::Safety)
+        );
         assert!(contains_ci(
             b"attempt 1 failed (INTERNAL (code 500): x",
             SERVER_500.as_bytes()
         ));
+        assert_eq!(
+            overload_kind(b"E1213 16:52:15.223497  102639 errorreport.go:282] agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.: NOT_FOUND (code 404): Requested entity was not found."),
+            Some(OverloadKind::NotFound404)
+        );
+        assert_eq!(
+            overload_kind(b"proxyconnect tcp: HTTP 404 Not Found"),
+            None
+        );
+    }
+
+    #[test]
+    fn message_size_400_is_distinct_from_region_and_quota_errors() {
+        let line = b"FAILED_PRECONDITION (code 400): The message size (37529697 bytes) exceeds 31.457MB limit.";
+        assert_eq!(
+            overload_kind(line),
+            Some(OverloadKind::MessageTooLarge {
+                bytes: 37_529_697,
+                limit_mb: "31.457".into(),
+            })
+        );
+        assert_eq!(count_refusals(line), 0);
+        assert_eq!(overload_kind(REFUSAL.as_bytes()), None);
+        assert_eq!(
+            overload_kind(b"HTTP 400 Bad Request: FAILED_PRECONDITION"),
+            None
+        );
+        assert_eq!(overload_kind(b"Agent terminated due to error"), None);
+        assert_eq!(overload_kind(b"The message size (123 bytes) exceeds"), None);
+    }
+
+    #[test]
+    fn message_size_in_multiline_json_uses_the_error_entry_stamp() {
+        let now = crate::utils::local_clock().expect("local clock");
+        let path = temp_log("message-size");
+        append(
+            &path,
+            &format!(
+                "E{:02}{:02} {}.123456 1 errorreport.go:282] HTTP 400 Bad Request\n\
+                 {{\n  \"error\": {{\n    \"code\": 400,\n\
+                 \"message\": \"The message size (42000000 bytes) exceeds 32 MB limit.\",\n\
+                 \"status\": \"FAILED_PRECONDITION\"\n  }}\n}}\n",
+                now.month, now.day, now.hms()
+            ),
+        );
+        let h = history(
+            std::slice::from_ref(&path),
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+        );
+        fs::remove_file(path).expect("remove test log");
+        let o = h.overloaded.expect("size error in JSON body");
+        assert_eq!(
+            o.kind,
+            OverloadKind::MessageTooLarge {
+                bytes: 42_000_000,
+                limit_mb: "32".into(),
+            }
+        );
+        assert!(h.refused.is_none() && h.refused_recent.is_none());
+        assert!(h.server_errors.is_none() && h.answered.is_none());
+    }
+
+    #[test]
+    fn not_found_404_is_counted_in_history() {
+        let Some(now) = crate::utils::local_clock() else {
+            return;
+        };
+        if now.second_of_day < 3600 {
+            return;
+        }
+        let sod = now.second_of_day - 45;
+        let stamp = format!(
+            "ERROR: logging before google.Init: E{:02}{:02} {:02}:{:02}:{:02}.223497  102639 errorreport.go:282] ",
+            now.month,
+            now.day,
+            sod / 3600,
+            (sod / 60) % 60,
+            sod % 60
+        );
+        let path = temp_log("not-found-404");
+        append(
+            &path,
+            &format!(
+                "{stamp}agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.: NOT_FOUND (code 404): Requested entity was not found.\n",
+            ),
+        );
+        let h = history(
+            std::slice::from_ref(&path),
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+        );
+        let o = h.overloaded.expect("404 inside recent window");
+        assert_eq!(o.kind, OverloadKind::NotFound404);
+        assert_eq!(o.count, 1);
+        let se = h.server_errors.expect("404 counted as server_error");
+        assert_eq!(se.count, 1);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -1722,5 +2196,29 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
             overload_model(b"UNAVAILABLE (code 503): The service is currently unavailable."),
             ""
         );
+    }
+
+    #[test]
+    fn direct_dial_wfp_10013_is_detected_without_proxyconnect() {
+        let en = br#"Post "https://oauth2.googleapis.com/token": dial tcp 209.85.233.95:443: connectex: An attempt was made to access a socket in a way forbidden by its access permissions."#;
+        let ru = "dial tcp 142.250.74.10:443: connectex: Сделана попытка доступа к сокету методом, запрещенным правами доступа.".as_bytes();
+        let via_proxy = br#"proxyconnect tcp: dial tcp 127.0.0.1:53130: connectex: An attempt was made to access a socket in a way forbidden by its access permissions."#;
+        assert!(is_direct_blocked_10013(en));
+        assert!(is_direct_blocked_10013(ru));
+        assert!(!is_direct_blocked_10013(via_proxy));
+    }
+
+    #[test]
+    fn third_party_8047_is_detected_without_proxyconnect() {
+        let refused = br#"failed to get load code assist response: Post "http://127.0.0.1:8047/v1internal/v1internal:loadCodeAssist": dial tcp 127.0.0.1:8047: connectex: No connection could be made because the target machine actively refused it."#;
+        let localhost_v1 = br#"Post "http://localhost:8047/v1internal:streamGenerateContent": EOF"#;
+        let fetch_models = br#"Post "http://127.0.0.1:8047/fetchAvailableModels": EOF"#;
+        let via_proxy = br#"Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": proxyconnect tcp: dial tcp 127.0.0.1:8047: connectex: No connection could be made because the target machine actively refused it."#;
+        let ours = br#"Post "https://oauth2.googleapis.com/token": proxyconnect tcp: dial tcp 127.0.0.1:53129: connectex: No connection could be made because the target machine actively refused it."#;
+        assert!(is_third_party_8047(refused));
+        assert!(is_third_party_8047(localhost_v1));
+        assert!(is_third_party_8047(fetch_models));
+        assert!(!is_third_party_8047(via_proxy));
+        assert!(!is_third_party_8047(ours));
     }
 }

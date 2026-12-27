@@ -55,7 +55,7 @@ procedure OpenLicense(Sender: TObject; const Link: string; LinkType: TSysLinkTyp
 var
   ResultCode: Integer;
 begin
-  ShellExecAsOriginalUser('open', 'https://github.com/confeden/Antigravity/blob/main/LICENSE',
+  ShellExecAsOriginalUser('open', 'https://github.com/confeden/AI-Unlocker/blob/main/LICENSE',
                           '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;
 
