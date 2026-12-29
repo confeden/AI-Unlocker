@@ -2,6 +2,7 @@
 """Host-side WSL launcher for Antigravity CLI in PAID mode."""
 
 import os
+import queue
 import shutil
 import signal
 import socket
@@ -39,6 +40,8 @@ KIND_OPEN = 1
 KIND_DATA = 2
 KIND_EOF = 3
 KIND_CLOSE = 4
+KIND_ACK = 5
+ACK_BATCH = 16
 HEADER_STRUCT = struct.Struct("!IBI")
 MAX_FRAME = 256 * 1024
 
@@ -77,6 +80,196 @@ def send_frame(bridge_stdin, write_lock, conn_id, kind, payload=b""):
         if payload:
             bridge_stdin.write(payload)
         bridge_stdin.flush()
+
+
+class _ClientState:
+    def __init__(self, conn_id, sock):
+        self.conn_id = conn_id
+        self.sock = sock
+        # Leave space for EOF even with a full data queue.
+        self.out = queue.Queue(maxsize=BridgeClients.DATA_SLOTS + 1)
+        self.half_done = False
+        self.eofq = False
+        self.gone = False
+        self.notify_close = False
+        self.drain_timer = None
+        self.pending = 0
+        self.credit = threading.Semaphore(1)
+
+
+class BridgeClients:
+    DATA_SLOTS = 64
+
+    def __init__(self, send, flow=False):
+        self.flow = flow
+        self.send = send
+        self.lock = threading.Lock()
+        self.conns = {}
+        self.closed = False
+
+    def add(self, conn_id, sock):
+        rec = _ClientState(conn_id, sock)
+        with self.lock:
+            stale = self.closed or conn_id in self.conns
+            if not stale:
+                self.conns[conn_id] = rec
+        if stale:
+            sock.close()
+            return
+        threading.Thread(target=self._read_loop, args=(rec,), daemon=True,
+                         name="bridge-read-%d" % conn_id).start()
+        threading.Thread(target=self._write_loop, args=(rec,), daemon=True,
+                         name="bridge-write-%d" % conn_id).start()
+
+    def _drain_timeout(self, rec):
+        if rec.drain_timer:
+            rec.drain_timer.cancel()
+        rec.drain_timer = threading.Timer(1, self._close_rec, args=(rec,))
+        rec.drain_timer.daemon = True
+        rec.drain_timer.start()
+
+    def deliver(self, conn_id, kind, payload=b""):
+        with self.lock:
+            rec = self.conns.get(conn_id)
+            if rec is None:
+                return
+            if kind == KIND_ACK:
+                if self.flow:
+                    rec.credit.release()
+                return
+            if kind == KIND_CLOSE and rec.pending:
+                # A peer may abort its input after sending a final response.
+                # Let the writer finish it, but never wait in the frame reader.
+                if rec.drain_timer is None:
+                    self._drain_timeout(rec)
+                kind = KIND_EOF
+            if kind == KIND_EOF:
+                if not rec.eofq:
+                    rec.eofq = True
+                    rec.out.put_nowait(None)
+                return
+            if kind == KIND_DATA:
+                if rec.eofq:
+                    return
+                if rec.out.qsize() < self.DATA_SLOTS:
+                    rec.pending += 1
+                    rec.out.put_nowait(payload)
+                    return
+                rec.notify_close = True
+        self._close_rec(rec)
+
+    def close_all(self):
+        with self.lock:
+            self.closed = True
+            recs = list(self.conns.values())
+        for rec in recs:
+            self._close_rec(rec)
+
+    def _close_rec(self, rec, notify=False, hard=True):
+        with self.lock:
+            if rec.gone:
+                return
+            rec.gone = True
+            if rec.drain_timer:
+                rec.drain_timer.cancel()
+            notify = notify and not rec.notify_close and not rec.drain_timer
+            rec.credit.release()
+            self.conns.pop(rec.conn_id, None)
+        try:
+            rec.out.put_nowait(None)
+        except queue.Full:
+            pass
+        if hard:
+            try:
+                rec.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        try:
+            rec.sock.close()
+        except OSError:
+            pass
+        if notify:
+            try:
+                self.send(rec.conn_id, KIND_CLOSE)
+            except OSError:
+                pass
+
+    def _finish(self, rec):
+        with self.lock:
+            if not rec.half_done:
+                rec.half_done = True
+                return
+        self._close_rec(rec, hard=False)
+
+    def _read_loop(self, rec):
+        try:
+            with self.lock:
+                if rec.gone:
+                    return
+            self.send(rec.conn_id, KIND_OPEN, b"flow" if self.flow else b"")
+            sent = 0
+            while True:
+                data = rec.sock.recv(32768)
+                if data:
+                    with self.lock:
+                        if rec.gone or rec.drain_timer:
+                            return
+                    self.send(rec.conn_id, KIND_DATA, data)
+                    sent += 1
+                    if self.flow and sent % ACK_BATCH == 0:
+                        rec.credit.acquire()
+                    continue
+                with self.lock:
+                    if rec.gone:
+                        return
+                self.send(rec.conn_id, KIND_EOF)
+                self._finish(rec)
+                return
+        except OSError:
+            self._close_rec(rec, notify=True)
+
+    def _write_loop(self, rec):
+        try:
+            self._write_pending(rec)
+        finally:
+            # CLOSE may block on the reverse pipe. Only a worker may send it.
+            if rec.notify_close:
+                try:
+                    self.send(rec.conn_id, KIND_CLOSE)
+                except OSError:
+                    pass
+
+    def _write_pending(self, rec):
+        received = 0
+        while True:
+            item = rec.out.get()
+            if item is None:
+                with self.lock:
+                    if rec.gone:
+                        return
+                try:
+                    rec.sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    self._close_rec(rec, notify=True)
+                    return
+                self._finish(rec)
+                return
+            try:
+                rec.sock.sendall(item)
+                with self.lock:
+                    rec.pending -= 1
+                    drained = rec.drain_timer and not rec.pending
+                    if rec.drain_timer and rec.pending and not rec.gone:
+                        self._drain_timeout(rec)
+                if drained:
+                    self._close_rec(rec)
+                    return
+                received += 1
+                if self.flow and received % ACK_BATCH == 0:
+                    self.send(rec.conn_id, KIND_ACK)
+            except OSError:
+                self._close_rec(rec, notify=True)
+                return
 
 
 def build_bwrap_cmd(sock_path, inner_py, real_agy, orig_agy, agy_args):
@@ -175,7 +368,7 @@ def main():
         return 1
 
     bridge = subprocess.Popen(
-        [win_exe, "--wsl-paid-bridge"],
+        [win_exe, "--wsl-paid-bridge", "--flow-control"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -187,7 +380,7 @@ def main():
     except OSError:
         line = b""
 
-    if line != b"READY\n":
+    if line not in (b"READY\n", b"READY FLOW\n"):
         msg = line.decode("utf-8", errors="replace").strip()
         if msg.startswith("ERR:"):
             msg = msg[4:].strip()
@@ -208,42 +401,19 @@ def main():
     session_dir = create_session_dir()
     sock_path = os.path.join(session_dir, "proxy.sock")
     unix_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    conns = {}
-    conns_lock = threading.Lock()
     write_lock = threading.Lock()
     stop_event = threading.Event()
     bwrap_holder = [None]
 
-    def close_conn(conn_id, notify_bridge):
-        with conns_lock:
-            sock = conns.pop(conn_id, None)
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
-        if notify_bridge and not stop_event.is_set():
-            try:
-                send_frame(bridge.stdin, write_lock, conn_id, KIND_CLOSE)
-            except OSError:
-                pass
+    def bridge_send(conn_id, kind, payload=b""):
+        send_frame(bridge.stdin, write_lock, conn_id, kind, payload)
 
-    def handle_unix_client(conn_id, client):
-        try:
-            send_frame(bridge.stdin, write_lock, conn_id, KIND_OPEN)
-            while not stop_event.is_set():
-                data = client.recv(32768)
-                if not data:
-                    send_frame(bridge.stdin, write_lock, conn_id, KIND_EOF)
-                    break
-                send_frame(bridge.stdin, write_lock, conn_id, KIND_DATA, data)
-        except OSError:
-            close_conn(conn_id, True)
+    clients = BridgeClients(bridge_send, flow=line == b"READY FLOW\n")
 
     def accept_loop():
         next_id = 1
         unix_srv.settimeout(0.2)
-        while not stop_event.is_set():
+        while not stop_event.is_set() and not clients.closed:
             try:
                 client, _ = unix_srv.accept()
             except socket.timeout:
@@ -252,10 +422,7 @@ def main():
                 break
             conn_id = next_id
             next_id += 1
-            with conns_lock:
-                conns[conn_id] = client
-            t = threading.Thread(target=handle_unix_client, args=(conn_id, client), daemon=True)
-            t.start()
+            clients.add(conn_id, client)
 
     def bridge_read_loop():
         try:
@@ -269,24 +436,8 @@ def main():
                 payload = read_exact(bridge.stdout, length) if length > 0 else b""
                 if payload is None:
                     break
-                if kind == KIND_DATA:
-                    with conns_lock:
-                        sock = conns.get(conn_id)
-                    if sock is not None:
-                        try:
-                            sock.sendall(payload)
-                        except OSError:
-                            close_conn(conn_id, True)
-                elif kind == KIND_EOF:
-                    with conns_lock:
-                        sock = conns.get(conn_id)
-                    if sock is not None:
-                        try:
-                            sock.shutdown(socket.SHUT_WR)
-                        except OSError:
-                            pass
-                elif kind == KIND_CLOSE:
-                    close_conn(conn_id, False)
+                if kind in (KIND_DATA, KIND_EOF, KIND_CLOSE, KIND_ACK):
+                    clients.deliver(conn_id, kind, payload)
         finally:
             stop_event.set()
             proc = bwrap_holder[0]
@@ -318,13 +469,7 @@ def main():
             unix_srv.close()
         except OSError:
             pass
-        with conns_lock:
-            for sock in conns.values():
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-            conns.clear()
+        clients.close_all()
         try:
             bridge.stdin.close()
         except OSError:
