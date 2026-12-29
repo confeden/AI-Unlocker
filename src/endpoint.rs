@@ -387,7 +387,7 @@ pub fn apply_proxy(url: &str, _ca_path: &str) -> Result<Outcome, String> {
     // lightdm/xfce4-session starts (Linux Mint XFCE) and a terminal or `agy`
     // launched from it never see it, so the patched CLI stayed on the direct
     // route and kept its 400 (P51). The shells source the same file.
-    let hooked = ensure_shell_hooks(&path);
+    let hooked = ensure_shell_hooks(&path, true);
     if already && !migrated && !hooked {
         return Ok(Outcome::AlreadySet);
     }
@@ -414,12 +414,13 @@ const SHELL_END: &str = "# <<< ag-unlocker <<<";
 
 /// The block put into a shell startup file: it sources the same `KEY=value`
 /// drop-in `environment.d` reads, so the port lives in one place and the block
-/// itself never changes. A missing file (after a revert) makes it a no-op.
-#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+/// itself never changes. Keep the port inherited from a PAID session.
+#[cfg(any(all(test, unix), not(any(windows, target_os = "macos"))))]
 fn shell_block(conf: &Path) -> String {
     format!(
-        "{SHELL_BEGIN}\n[ -r '{p}' ] && {{ set -a; . '{p}'; set +a; }}\n{SHELL_END}\n",
-        p = conf.display()
+        "{SHELL_BEGIN}\nif [ -z \"${{{k}:-}}\" ] && [ -r {p} ]; then . {p}; export {k}; fi\n{SHELL_END}\n",
+        k = PROXY_ENV_VAR,
+        p = crate::elevate::shell_quote(&conf.to_string_lossy())
     )
 }
 
@@ -461,7 +462,7 @@ fn shell_files(home: &Path) -> [(PathBuf, bool); 2] {
 
 /// True when any file was changed.
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-fn ensure_shell_hooks(conf: &Path) -> bool {
+fn ensure_shell_hooks(conf: &Path, install: bool) -> bool {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return false;
     };
@@ -473,6 +474,9 @@ fn ensure_shell_hooks(conf: &Path) -> bool {
             Err(_) if create && !file.exists() => String::new(),
             Err(_) => continue,
         };
+        if !install && !(text.contains(SHELL_BEGIN) && text.contains(SHELL_END)) {
+            continue;
+        }
         if let Some(new) = rewrite_shell_block(&text, Some(&block)) {
             changed |= fs::write(&file, new).is_ok();
         }
@@ -835,10 +839,16 @@ fn set_our_proxy_env(ours: &str) -> Result<Outcome, String> {
     if current_env(PROXY_ENV_VAR).is_some_and(|v| is_our_proxy_value(&v, ours)) {
         // Still ours and still current - but an old user-wide pair may be sitting
         // beside it, and this path is the one a rebooted machine takes.
-        return match remove_legacy_proxy_env(ours) {
-            Ok(true) => Ok(Outcome::Applied),
-            _ => Ok(Outcome::AlreadySet),
-        };
+        let changed = remove_legacy_proxy_env(ours).unwrap_or(false);
+        // Upgrade existing hooks even when the configured port did not change.
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let changed = environment_d_path()
+            .is_ok_and(|conf| conf.is_file() && ensure_shell_hooks(&conf, false))
+            || changed;
+        if changed {
+            return Ok(Outcome::Applied);
+        }
+        return Ok(Outcome::AlreadySet);
     }
     apply_proxy(ours, "")
 }
@@ -1316,6 +1326,46 @@ pub fn remove_paid_proxy_env() -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_block_preserves_the_session_proxy_and_exports_the_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "ag-{}-{}",
+            crate::paid::next_conn_id(),
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let conf = dir.join("user's config");
+        let session = "http://127.0.0.1:43210";
+        fs::write(&conf, format!("{}=http://127.0.0.1:53129\n", PROXY_ENV_VAR)).unwrap();
+        let old = format!("before\n{SHELL_BEGIN}\nold\n{SHELL_END}\nafter\n");
+        let block = shell_block(&conf);
+        let updated = rewrite_shell_block(&old, Some(&block)).unwrap();
+        assert_eq!(updated, format!("before\n{block}after\n"));
+        assert_eq!(rewrite_shell_block(&updated, Some(&block)), None);
+        let run = |inherited: Option<&str>| -> String {
+            let script = format!(
+                "{}\n/bin/sh -c 'printf \"%s\" \"${{AG_LS_PROXY-}}\"'",
+                block
+            );
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-euc").arg(&script).env_clear();
+            if let Some(v) = inherited {
+                cmd.env(PROXY_ENV_VAR, v);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout).to_string()
+        };
+        assert_eq!(run(Some(session)), session);
+        assert_eq!(run(Some("")), "http://127.0.0.1:53129");
+        assert_eq!(run(None), "http://127.0.0.1:53129");
+        fs::remove_file(&conf).unwrap();
+        assert_eq!(run(None), "");
+        assert_eq!(run(Some(session)), session);
+        fs::remove_dir(&dir).unwrap();
+    }
 
     /// The shell block is added once, is idempotent, keeps the user's own lines
     /// and comes out again exactly as it went in.
