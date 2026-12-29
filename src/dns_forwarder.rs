@@ -759,6 +759,7 @@ fn warm_forever() {
                 last_logged_egress = Some(egress_state);
             }
             let was = net::tunnel_up();
+            net::set_vpn_active(tunnel);
             net::set_pin_interface(match &eg {
                 Some(e) if tunnel => e.if_index,
                 _ => 0,

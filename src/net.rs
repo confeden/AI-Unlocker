@@ -54,9 +54,17 @@ pub fn last_reached() -> u64 {
     REACHED.load(Ordering::Relaxed)
 }
 
-/// Whether a tunnel holds the default route, as the relay last saw it.
+/// Whether a VPN tunnel is up, as the relay's warm loop last detected it.
+/// The pin alone no longer implies a tunnel: a deployment may steer traffic
+/// by the routing table (pin 0) while the tunnel still carries the rest.
+static VPN_ACTIVE: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_vpn_active(v: bool) {
+    VPN_ACTIVE.store(u32::from(v), Ordering::Relaxed);
+}
+
 pub fn tunnel_up() -> bool {
-    pin_interface() != 0
+    VPN_ACTIVE.load(Ordering::Relaxed) != 0 || pin_interface() != 0
 }
 
 /// Connects to `addr` inside `timeout`, leaving through `if_index` when it is
