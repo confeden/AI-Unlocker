@@ -719,10 +719,10 @@ fn discover() -> Vec<PathBuf> {
             }
         }
     }
-    // A root-owned Linux install (`/opt`) is not this process's to write: every
-    // poll would fail with a permission error and be logged as a retry. The
-    // window patches it through pkexec when the user asks (`elevate`).
-    installs.retain(|inst| !crate::elevate::needs_root(inst));
+    // A root-owned Linux install (`/opt`) or macOS App-Management-blocked bundle
+    // is not this process's to write: every poll would fail with a permission
+    // error and be logged as a retry. The window handles elevation / TCC guidance.
+    installs.retain(|inst| crate::elevate::write_access(inst) == crate::elevate::WriteAccess::Allowed);
     installs
 }
 

@@ -46,6 +46,18 @@ fn backup_once(target: &Path) {
     }
 }
 
+fn format_write_err(path: &Path, e: std::io::Error) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::app_management_hint(path, &e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        e.to_string()
+    }
+}
+
 /// Writes `content` to `path` without a torn intermediate state: a sibling temp
 /// on the same directory, then a rename over the target (atomic replace on
 /// Windows and POSIX). A crash or power loss leaves either the old file or the
@@ -87,7 +99,7 @@ fn restore_js(target: &Path) -> Result<bool, String> {
         let data = fs::read(&bak).map_err(|e| format!("не прочитать бэкап: {}", e))?;
         let text = String::from_utf8_lossy(&data).into_owned();
         write_atomic(target, &text)
-            .map_err(|e| format!("не записать {}: {}", target.display(), e))?;
+            .map_err(|e| format!("не записать {}: {}", target.display(), format_write_err(target, e)))?;
         fs::remove_file(&bak).map_err(|e| format!("не удалить бэкап: {e}"))?;
         return Ok(true);
     }
@@ -222,7 +234,7 @@ pub fn patch_ide(_inst: &Path, main_js: &Path) -> Result<(), String> {
         // Pristine copy before the first edit, so the revert can restore it (G25),
         // then an atomic write so a crash cannot leave a half-written main.js.
         backup_once(main_js);
-        write_atomic(main_js, &new_content).map_err(|e| e.to_string())?;
+        write_atomic(main_js, &new_content).map_err(|e| format_write_err(main_js, e))?;
         Ok(())
     } else {
         Err("Сигнатура не найдена (возможно, установлена другая версия)".to_string())
@@ -279,7 +291,7 @@ pub fn patch_desktop(_inst: &Path, main_js: &Path) -> Result<bool, String> {
     // No JS modification needed — skip proxy hook and inline patches.
     if is_new_desktop_architecture(&cleaned) {
         if cleaned != content {
-            fs::write(main_js, &cleaned).map_err(|e| e.to_string())?;
+            fs::write(main_js, &cleaned).map_err(|e| format_write_err(main_js, e))?;
             println!("  [INFO] Удалён устаревший JS-патч");
         }
         println!("  [INFO] v2.4+ архитектура — JS-патч не требуется (auth в Language Server)");
@@ -457,7 +469,7 @@ _elec.app.whenReady = function() {
         inline_patched,
         crate::canary::file_marker()
     );
-    fs::write(main_js, new_content).map_err(|e| e.to_string())?;
+    fs::write(main_js, new_content).map_err(|e| format_write_err(main_js, e))?;
     Ok(true)
 }
 
@@ -696,6 +708,6 @@ pub fn patch_extension_js(inst: &Path) -> Result<bool, String> {
         crate::canary::file_marker()
     );
     backup_once(&ext_path);
-    write_atomic(&ext_path, &marked).map_err(|e| e.to_string())?;
+    write_atomic(&ext_path, &marked).map_err(|e| format_write_err(&ext_path, e))?;
     Ok(true)
 }

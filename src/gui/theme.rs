@@ -93,6 +93,24 @@ fn ui_font() -> Option<(&'static str, egui::FontData)> {
     None
 }
 
+#[cfg(target_os = "macos")]
+fn fallback_fonts() -> Vec<(&'static str, egui::FontData)> {
+    // EgUi's default font lacks `→` (U+2192), so append a system TTF as a
+    // fallback only, leaving existing macOS primary typography unchanged.
+    ["/System/Library/Fonts/Supplemental/Arial.ttf", "/Library/Fonts/Arial.ttf"]
+        .into_iter()
+        .find_map(|path| {
+            let bytes = std::fs::read(path).ok()?;
+            Some(vec![("Arial Fallback", egui::FontData::from_owned(bytes))])
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fallback_fonts() -> Vec<(&'static str, egui::FontData)> {
+    Vec::new()
+}
+
 fn install_font(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     if let Some((name, data)) = ui_font() {
@@ -104,6 +122,21 @@ fn install_font(ctx: &egui::Context) {
             .entry(egui::FontFamily::Proportional)
             .or_default()
             .insert(0, name.to_string());
+    }
+    for (name, data) in fallback_fonts() {
+        fonts
+            .font_data
+            .insert(name.to_string(), std::sync::Arc::new(data));
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push(name.to_string());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push(name.to_string());
     }
     fonts.font_data.insert(
         "Lucide".into(),

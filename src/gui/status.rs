@@ -73,6 +73,8 @@ pub enum Action {
     SwitchDesktopFromWsl,
     /// Repair the Windows browser extension Native Messaging host (e.g. UAC / RUNASADMIN).
     FixWebExtension,
+    /// Open macOS Privacy & Security > App Management settings.
+    OpenMacAppManagement,
 }
 
 impl Action {
@@ -86,6 +88,7 @@ impl Action {
             Action::FixPaidRestart => "Исправить и перезапустить",
             Action::SwitchDesktopFromWsl => "Переключить на Windows",
             Action::FixWebExtension => "Починить связь",
+            Action::OpenMacAppManagement => "Открыть настройки macOS",
         }
     }
 }
@@ -192,6 +195,8 @@ pub struct Facts {
     pub desktop_wsl_distro: Option<String>,
     /// Native Messaging host path blocked by Windows RUNASADMIN / UAC.
     pub web_uac_blocked: Option<String>,
+    /// True when macOS TCC App Management blocked modifying an `.app` bundle.
+    pub macos_app_management_blocked: bool,
 }
 
 /// One 401 can be a token refreshed a moment late; a credential Google stopped
@@ -334,6 +339,7 @@ impl Facts {
             direct_blocked_10013: gate.direct_blocked_10013.map(|d| aged(d.ago)),
             third_party_8047: gate.third_party_8047.map(|d| aged(d.ago)),
             desktop_wsl_distro: s.desktop_wsl_distro.clone(),
+            macos_app_management_blocked: s.macos_app_management_blocked,
             web_uac_blocked: {
                 #[cfg(windows)]
                 {
@@ -801,6 +807,20 @@ pub fn headline(f: &Facts) -> Headline {
                 crate::utils::ELEVATION_PROFILE_NOTE
             ),
             action: Some(Action::Elevate),
+        };
+    }
+
+    if f.macos_app_management_blocked && !f.patch_on {
+        return Headline {
+            tone: Tone::Action,
+            title: "macOS запретил изменение Antigravity".into(),
+            detail: "macOS блокирует изменение приложений в /Applications (защита «Управление \
+                     приложениями», даже с паролем администратора). Нажмите кнопку ниже, в \
+                     открывшемся разделе нажмите «+», выберите «AI Unlocker» и включите тумблер \
+                     (после обновления — выключите и включите снова), затем перезапустите \
+                     AI Unlocker (Cmd+Q) и повторите."
+                .into(),
+            action: Some(Action::OpenMacAppManagement),
         };
     }
 
@@ -1936,6 +1956,7 @@ mod tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            macos_app_management_blocked: false,
             relay_egress: None,
         };
         s.installs.push(crate::ops::InstallRow {
@@ -2195,6 +2216,7 @@ mod tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            macos_app_management_blocked: false,
             relay_egress: None,
         };
         let now = crate::gate::now_unix();
@@ -2439,11 +2461,35 @@ mod tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            macos_app_management_blocked: false,
             relay_egress: None,
         };
         let f = Facts::read(&s, &crate::gate::View::default(), Duration::ZERO);
         assert!(f.paid_antigravity);
         assert!(f.bypass_on);
         assert!(f.rules);
+    }
+
+    #[test]
+    fn macos_app_management_block_shows_settings_action_until_patched() {
+        let blocked = Facts {
+            macos_app_management_blocked: true,
+            patch_on: false,
+            ..working()
+        };
+        let h = headline(&blocked);
+        assert_eq!(h.tone, Tone::Action);
+        assert_eq!(h.title, "macOS запретил изменение Antigravity");
+        assert_eq!(h.action, Some(Action::OpenMacAppManagement));
+
+        let patched = Facts {
+            macos_app_management_blocked: true,
+            patch_on: true,
+            ..working()
+        };
+        assert_ne!(
+            headline(&patched).title,
+            "macOS запретил изменение Antigravity"
+        );
     }
 }

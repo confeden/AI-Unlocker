@@ -117,9 +117,13 @@ fn is_locked_write_error(e: &std::io::Error) -> bool {
 /// to launch. A running executable is locked on Windows, so the owning process is
 /// killed and the write retried only if the first attempt actually fails.
 fn write_binary(bin_path: &Path, data: &[u8]) -> Result<(), String> {
+    write_binary_with(bin_path, data, true)
+}
+
+fn write_binary_with(bin_path: &Path, data: &[u8], kill_locked: bool) -> Result<(), String> {
     let res = match write_atomic(bin_path, data) {
         Ok(()) => Ok(()),
-        Err(e) if is_locked_write_error(&e) => {
+        Err(e) if kill_locked && is_locked_write_error(&e) => {
             kill_holder(bin_path);
             thread::sleep(Duration::from_millis(500));
             write_atomic(bin_path, data).map_err(|e| e.to_string())
@@ -2436,11 +2440,7 @@ pub(crate) fn ensure_proxy_patch(bin_path: &Path, kill_locked: bool) -> Result<b
     if replaced == 0 && !plugin_changed {
         return Ok(false);
     }
-    if kill_locked {
-        write_binary(bin_path, &data)?;
-    } else {
-        write_atomic(bin_path, &data).map_err(|e| e.to_string())?;
-    }
+    write_binary_with(bin_path, &data, kill_locked)?;
     Ok(true)
 }
 
@@ -2455,11 +2455,7 @@ pub(crate) fn patch_proxy_var_with(bin_path: &Path, kill_locked: bool) -> Result
     }
     let plugin_changed = patch_plugin_proxy_logged(bin_path, &mut data);
     if replaced > 0 || plugin_changed {
-        if kill_locked {
-            write_binary(bin_path, &data)?;
-        } else {
-            write_atomic(bin_path, &data).map_err(|e| e.to_string())?;
-        }
+        write_binary_with(bin_path, &data, kill_locked)?;
     }
     Ok(replaced)
 }
@@ -2567,17 +2563,13 @@ fn repatch_with(bin_path: &Path, kill_locked: bool) -> RepatchOutcome {
         // yet. Killing a running language server mid-session for that is a worse
         // outcome than waiting; the file settles and the next poll retries.
         if proxy > 0 || plugin_proxy {
-            if let Err(e) = write_atomic(bin_path, &data) {
-                return RepatchOutcome::Deferred(e.to_string());
+            if let Err(e) = write_binary_with(bin_path, &data, false) {
+                return RepatchOutcome::Deferred(e);
             }
         }
         return RepatchOutcome::AlreadyPatched;
     }
-    let written = if kill_locked {
-        write_binary(bin_path, &data)
-    } else {
-        write_atomic(bin_path, &data).map_err(|e| e.to_string())
-    };
+    let written = write_binary_with(bin_path, &data, kill_locked);
     match written {
         Ok(()) => RepatchOutcome::Repatched(replaced),
         Err(e) => RepatchOutcome::Failed(e),

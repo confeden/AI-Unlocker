@@ -226,6 +226,7 @@ pub struct Status {
     pub paid_cli_warnings: Vec<(crate::paid::PaidApp, String)>,
     pub paid_restart_needed: Vec<String>,
     pub desktop_wsl_distro: Option<String>,
+    pub macos_app_management_blocked: bool,
     /// Where **our own** service's connections leave. `None` when there was
     /// nothing to read, or no tunnel to read it against.
     ///
@@ -444,6 +445,27 @@ pub fn spawn(events: Sender<Event>, wake: Box<dyn Fn() + Send>) -> Worker {
 // The worker loop
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyVarCarry {
+    /// No patch run in this session (or cleared after installs became patched).
+    Unknown,
+    /// At least one patched install carries the renamed proxy variable.
+    Carried,
+    /// At least one install was patched, but none carried the proxy variable signature.
+    MissingInBinary,
+    /// The patch attempt failed completely (`ok == 0`) — no binary was patched.
+    PatchFailed,
+    /// The user explicitly unpatched the client in this session.
+    Unpatched,
+}
+
+fn error_is_macos_app_management(err: &str) -> bool {
+    cfg!(target_os = "macos")
+        && (err.contains("Управление приложениями")
+            || err.contains("Operation not permitted")
+            || err.contains("os error 1)"))
+}
+
 struct Ctx {
     events: Sender<Event>,
     wake: Box<dyn Fn() + Send>,
@@ -454,8 +476,9 @@ struct Ctx {
     /// sticky "it landed" atomic was harmless there. A window that patches
     /// twice would inherit the first run's verdict and keep writing a variable
     /// that nothing reads any more. Reset on every patch.
-    proxy_var_carried: Option<bool>,
+    proxy_var_carried: ProxyVarCarry,
     proxy_var_retryable: bool,
+    macos_app_management_blocked: bool,
     /// What the last deep pass found, per install.
     ///
     /// A shallow refresh must not throw this away: reading a 150 MB binary is
@@ -528,8 +551,9 @@ fn run_worker(
         events,
         wake,
         settings: Settings::load(),
-        proxy_var_carried: None,
+        proxy_var_carried: ProxyVarCarry::Unknown,
         proxy_var_retryable: false,
+        macos_app_management_blocked: false,
         patched_seen: HashMap::new(),
         vpn: None,
         relay_egress: None,
@@ -1780,6 +1804,13 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
     } else {
         State::Off
     };
+    if client_patch == State::On {
+        ctx.macos_app_management_blocked = false;
+        if ctx.proxy_var_carried == ProxyVarCarry::PatchFailed {
+            ctx.proxy_var_carried = ProxyVarCarry::Unknown;
+        }
+    }
+    let macos_app_management_blocked = ctx.macos_app_management_blocked && client_patch != State::On;
 
     #[cfg(windows)]
     let paid_apps = crate::paid_windows::discover_apps_with_msix(&installs, msix);
@@ -1833,6 +1864,7 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         paid_restart_needed,
         installs,
         desktop_wsl_distro,
+        macos_app_management_blocked,
     }
     .with_settings_switches(&ctx.settings)
 }
@@ -2316,8 +2348,10 @@ fn enable_all(ctx: &mut Ctx) {
     // Only when it is not already on everywhere: patching closes Antigravity,
     // and closing it for a no-op is exactly the kind of surprise this button
     // must not have.
-    if !patch_is_on(ctx) {
+    let mut patch_ready = patch_is_on(ctx);
+    if !patch_ready {
         apply(ctx, Cap::ClientPatch, true);
+        patch_ready = ctx.settings.client_patch;
     }
     if crate::paid::antigravity_enabled() {
         if watchdog_allowed(admin) && !background::is_watchdog_enabled() {
@@ -2348,7 +2382,7 @@ fn enable_all(ctx: &mut Ctx) {
     }
     // A proxy the user set up themselves stays theirs (G33): `enable_local_proxy`
     // says so and leaves ours off, which also keeps the loopback door shut.
-    if !endpoint::proxy_env_is_ours() {
+    if patch_ready && !endpoint::proxy_env_is_ours() {
         apply(ctx, Cap::LocalProxy, true);
     }
     // Whether or not the patch found anything to patch: auto-patch is what
@@ -2356,10 +2390,19 @@ fn enable_all(ctx: &mut Ctx) {
     if watchdog_allowed(admin) && !background::is_watchdog_enabled() {
         apply(ctx, Cap::Watchdog, true);
     }
-    ctx.log(
-        Level::Ok,
-        "Готово. Откройте Antigravity и напишите что-нибудь в чат — здесь появится подтверждение, что модель ответила.",
-    );
+    let proxy_ready = endpoint::proxy_env_is_ours()
+        || endpoint::foreign_proxy(&proxy::proxy_url()).is_some();
+    if patch_ready && proxy_ready {
+        ctx.log(
+            Level::Ok,
+            "Готово. Откройте Antigravity и напишите что-нибудь в чат — здесь появится подтверждение, что модель ответила.",
+        );
+    } else {
+        ctx.log(
+            Level::Warn,
+            "Включено не всё — устраните ошибку выше и нажмите «Включить всё» снова.",
+        );
+    }
 }
 
 fn patch_is_on(ctx: &Ctx) -> bool {
@@ -2563,39 +2606,73 @@ fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>, interactive: 
     for (label, inst) in found {
         // Never a password prompt nobody asked for: the automatic pass leaves a
         // root-owned install to the button, which asks.
-        if crate::elevate::needs_root(&inst) {
-            if interactive {
-                let where_ = crate::utils::mask_path(&inst.display().to_string());
-                ctx.log(
-                    Level::Step,
-                    format!("{where_} принадлежит root — запрашиваю пароль для записи патча"),
-                );
-                match crate::elevate::patch_as_root(&inst) {
-                    Ok(done) => {
-                        wrote = true;
-                        if done.proxy_var {
-                            ctx.proxy_var_carried = Some(true);
+        match crate::elevate::write_access(&inst) {
+            crate::elevate::WriteAccess::AppManagementBlocked => {
+                ctx.macos_app_management_blocked = true;
+                if interactive {
+                    let where_ = crate::utils::mask_path(&inst.display().to_string());
+                    #[cfg(target_os = "macos")]
+                    ctx.log(
+                        Level::Err,
+                        format!("{where_} — {}", crate::macos::app_management_blocked_message(&inst)),
+                    );
+                    #[cfg(not(target_os = "macos"))]
+                    ctx.log(
+                        Level::Err,
+                        format!("{where_} — нет прав на изменение приложения."),
+                    );
+                } else {
+                    ctx.log(
+                        Level::Warn,
+                        format!(
+                            "Автопатч: {} — macOS запретил изменение приложения (защита «Управление приложениями»). Разрешите AI Unlocker в Системных настройках > Конфиденциальность и безопасность > Управление приложениями и перезапустите AI Unlocker (Cmd+Q).",
+                            label
+                        ),
+                    );
+                }
+                continue;
+            }
+            crate::elevate::WriteAccess::NeedsRoot => {
+                if interactive {
+                    let where_ = crate::utils::mask_path(&inst.display().to_string());
+                    ctx.log(
+                        Level::Step,
+                        format!("{where_} принадлежит root — запрашиваю пароль для записи патча"),
+                    );
+                    match crate::elevate::patch_as_root(&inst) {
+                        Ok(done) => {
+                            wrote = true;
+                            ctx.macos_app_management_blocked = false;
+                            if done.proxy_var {
+                                ctx.proxy_var_carried = ProxyVarCarry::Carried;
+                            }
+                            if done.proxy_var_retryable {
+                                ctx.proxy_var_retryable = true;
+                            }
+                            ctx.log(Level::Ok, format!("{} — {}", done.label, where_));
+                            for w in done.warnings {
+                                ctx.log(Level::Warn, w);
+                            }
                         }
-                        if done.proxy_var_retryable {
-                            ctx.proxy_var_retryable = true;
-                        }
-                        ctx.log(Level::Ok, format!("{} — {}", done.label, where_));
-                        for w in done.warnings {
-                            ctx.log(Level::Warn, w);
+                        Err(e) => {
+                            if error_is_macos_app_management(&e) {
+                                ctx.macos_app_management_blocked = true;
+                            }
+                            ctx.log(Level::Err, format!("{where_} — {e}"));
                         }
                     }
-                    Err(e) => ctx.log(Level::Err, format!("{where_} — {e}")),
+                } else {
+                    ctx.log(
+                        Level::Warn,
+                        format!(
+                            "Автопатч: {} — установка принадлежит root. Нажмите «Пропатчить» в «Интеграции» или «Включить всё» и введите пароль.",
+                            label
+                        ),
+                    );
                 }
-            } else {
-                ctx.log(
-                    Level::Warn,
-                    format!(
-                        "Автопатч: {} — установка принадлежит root. Нажмите «Пропатчить» в «Интеграции» или «Включить всё» и введите пароль.",
-                        label
-                    ),
-                );
+                continue;
             }
-            continue;
+            crate::elevate::WriteAccess::Allowed => {}
         }
         let mut patched = 0usize;
         let mut unknown = 0usize;
@@ -2612,12 +2689,16 @@ fn patch_found(ctx: &mut Ctx, found: Vec<(&'static str, PathBuf)>, interactive: 
         let where_ = crate::utils::mask_path(&inst.display().to_string());
         if patched > 0 {
             wrote = true;
+            ctx.macos_app_management_blocked = false;
             ctx.log(
                 Level::Ok,
                 format!("Автопатч: {} — патч наложен ({})", label, where_),
             );
         }
         if let Some(e) = failed {
+            if error_is_macos_app_management(&e) {
+                ctx.macos_app_management_blocked = true;
+            }
             ctx.log(
                 Level::Warn,
                 format!(
@@ -2669,74 +2750,82 @@ fn enable_client_patch(ctx: &mut Ctx) -> bool {
         return false;
     }
 
-    // Recomputed every run: see Ctx::proxy_var_carried.
-    ctx.proxy_var_carried = Some(false);
-    ctx.proxy_var_retryable = false;
-
     let mut ok = 0usize;
+    let mut carried_any = false;
+    let mut retryable_any = false;
+    let mut blocked_tcc = false;
     for inst in &targets {
-        // A root-owned Linux install: only this write is done as root, behind
-        // the desktop's password prompt (`elevate`).
-        if crate::elevate::needs_root(inst) {
-            let where_ = crate::utils::mask_path(&inst.display().to_string());
-            ctx.log(
-                Level::Step,
-                format!("{where_} принадлежит root — запрашиваю пароль для записи патча"),
-            );
-            match crate::elevate::patch_as_root(inst) {
-                Ok(done) => {
-                    ok += 1;
-                    if done.proxy_var {
-                        ctx.proxy_var_carried = Some(true);
+        let where_ = crate::utils::mask_path(&inst.display().to_string());
+        match crate::elevate::write_access(inst) {
+            crate::elevate::WriteAccess::AppManagementBlocked => {
+                blocked_tcc = true;
+                #[cfg(target_os = "macos")]
+                ctx.log(
+                    Level::Err,
+                    format!("{where_} — {}", crate::macos::app_management_blocked_message(inst)),
+                );
+                #[cfg(not(target_os = "macos"))]
+                ctx.log(
+                    Level::Err,
+                    format!("{where_} — нет прав на изменение приложения."),
+                );
+                continue;
+            }
+            // A root-owned Linux/macOS install: only this write is done as root,
+            // behind the desktop's password prompt (`elevate`).
+            crate::elevate::WriteAccess::NeedsRoot => {
+                ctx.log(
+                    Level::Step,
+                    format!("{where_} принадлежит root — запрашиваю пароль для записи патча"),
+                );
+                match crate::elevate::patch_as_root(inst) {
+                    Ok(done) => {
+                        ok += 1;
+                        carried_any |= done.proxy_var;
+                        retryable_any |= done.proxy_var_retryable;
+                        ctx.log(Level::Ok, format!("{} — {}", done.label, where_));
+                        for w in done.warnings {
+                            ctx.log(Level::Warn, w);
+                        }
                     }
-                    if done.proxy_var_retryable {
-                        ctx.proxy_var_retryable = true;
-                    }
-                    ctx.log(Level::Ok, format!("{} — {}", done.label, where_));
-                    for w in done.warnings {
-                        ctx.log(Level::Warn, w);
+                    Err(e) => {
+                        blocked_tcc |= error_is_macos_app_management(&e);
+                        ctx.log(Level::Err, format!("{where_} — {e}"));
                     }
                 }
-                Err(e) => ctx.log(Level::Err, format!("{where_} — {e}")),
+                continue;
             }
-            continue;
+            crate::elevate::WriteAccess::Allowed => {}
         }
         match crate::process_install(inst) {
             Ok(outcome) => {
                 ok += 1;
-                if outcome.summary.proxy_var > 0 {
-                    ctx.proxy_var_carried = Some(true);
-                }
-                if outcome.summary.proxy_var_retryable {
-                    ctx.proxy_var_retryable = true;
-                }
-                ctx.log(
-                    Level::Ok,
-                    format!(
-                        "{} — {}",
-                        outcome.label,
-                        crate::utils::mask_path(&inst.display().to_string())
-                    ),
-                );
+                carried_any |= outcome.summary.proxy_var > 0;
+                retryable_any |= outcome.summary.proxy_var_retryable;
+                ctx.log(Level::Ok, format!("{} — {}", outcome.label, where_));
                 for w in outcome.warnings {
                     ctx.log(Level::Warn, w);
                 }
             }
-            Err(e) => ctx.log(
-                Level::Err,
-                format!(
-                    "{} — {}",
-                    crate::utils::mask_path(&inst.display().to_string()),
-                    e
-                ),
-            ),
+            Err(e) => {
+                blocked_tcc |= error_is_macos_app_management(&e);
+                ctx.log(Level::Err, format!("{where_} — {e}"));
+            }
         }
     }
 
+    ctx.proxy_var_retryable = retryable_any;
+    ctx.macos_app_management_blocked = blocked_tcc;
     if ok == 0 {
+        ctx.proxy_var_carried = ProxyVarCarry::PatchFailed;
         ctx.log(Level::Err, "Ни одна установка не пропатчена.");
         return false;
     }
+    ctx.proxy_var_carried = if carried_any {
+        ProxyVarCarry::Carried
+    } else {
+        ProxyVarCarry::MissingInBinary
+    };
 
     // I39: the legacy CA comes out last, and `remove_legacy_ca` itself refuses
     // while the relay is still an older build.
@@ -2829,7 +2918,7 @@ fn disable_client_patch(ctx: &mut Ctx) {
     // machine must not keep it: it would sit in the user environment forever,
     // naming a port nothing listens on.
     disable_local_proxy(ctx);
-    ctx.proxy_var_carried = Some(false);
+    ctx.proxy_var_carried = ProxyVarCarry::Unpatched;
 
     if want_relay {
         if let Err(e) = background::ensure_running() {
@@ -3311,18 +3400,36 @@ fn enable_local_proxy(ctx: &mut Ctx) {
     }
 
     // 3. The variable has a private name that only a patched binary reads. If
-    //    the rename did not land, writing it is writing into nothing.
-    if ctx.proxy_var_carried == Some(false) {
-        ctx.log(
-            Level::Err,
-            if ctx.proxy_var_retryable {
-                "Файл был занят — закройте Antigravity полностью и включите переключатель заново."
-            } else {
-                "В этой сборке Antigravity нет места для переменной прокси — \
-                 вероятно, вышла новая версия и нужен более новый анлокер."
-            },
-        );
-        return;
+    //    the patch failed, was reverted, or the rename did not land, writing it
+    //    is writing into nothing.
+    match ctx.proxy_var_carried {
+        ProxyVarCarry::PatchFailed => {
+            ctx.log(
+                Level::Err,
+                "Локальный прокси не включён: сначала нужно успешно применить патч клиента Antigravity (см. ошибку выше).",
+            );
+            return;
+        }
+        ProxyVarCarry::Unpatched => {
+            ctx.log(
+                Level::Err,
+                "Локальный прокси не включён: патч клиента Antigravity снят.",
+            );
+            return;
+        }
+        ProxyVarCarry::MissingInBinary => {
+            ctx.log(
+                Level::Err,
+                if ctx.proxy_var_retryable {
+                    "Файл был занят — закройте Antigravity полностью и включите переключатель заново."
+                } else {
+                    "В этой сборке Antigravity нет места для переменной прокси — \
+                     вероятно, вышла новая версия и нужен более новый анлокер."
+                },
+            );
+            return;
+        }
+        ProxyVarCarry::Unknown | ProxyVarCarry::Carried => {}
     }
 
     // 4. I53/G31: never name a listener that is not there. A variable pointing
@@ -3716,8 +3823,9 @@ mod tests {
             events: tx,
             wake: Box::new(|| {}),
             settings: Settings::load(),
-            proxy_var_carried: None,
+            proxy_var_carried: ProxyVarCarry::Unknown,
             proxy_var_retryable: false,
+            macos_app_management_blocked: false,
             patched_seen: HashMap::new(),
             vpn: Some(VpnSeen::None),
             relay_egress: None,
@@ -3806,6 +3914,7 @@ mod tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            macos_app_management_blocked: false,
             relay_egress: None,
         }
     }
@@ -3852,8 +3961,9 @@ mod tests {
             settings,
             events: tx,
             wake: Box::new(|| {}),
-            proxy_var_carried: None,
+            proxy_var_carried: ProxyVarCarry::Unknown,
             proxy_var_retryable: false,
+            macos_app_management_blocked: false,
             patched_seen: HashMap::new(),
             vpn: None,
             relay_egress: None,
@@ -3940,8 +4050,9 @@ mod tests {
             settings,
             events: tx,
             wake: Box::new(|| {}),
-            proxy_var_carried: None,
+            proxy_var_carried: ProxyVarCarry::Unknown,
             proxy_var_retryable: false,
+            macos_app_management_blocked: false,
             patched_seen: HashMap::new(),
             vpn: None,
             relay_egress: None,
@@ -4039,5 +4150,59 @@ mod tests {
         assert!(!settle_vscode_telemetry_defaults_for(&mut s_absent, true));
         assert!(!s_absent.telemetry_disable_vscode);
         assert!(s_absent.should_offer_vscode_telemetry(true));
+    }
+
+    #[test]
+    fn enable_local_proxy_distinguishes_patch_failure_from_missing_signature() {
+        let make_ctx = |carry: ProxyVarCarry, retryable: bool| {
+            let (tx, rx) = mpsc::channel();
+            let ctx = Ctx {
+                events: tx,
+                wake: Box::new(|| {}),
+                settings: Settings::default(),
+                proxy_var_carried: carry,
+                proxy_var_retryable: retryable,
+                macos_app_management_blocked: false,
+                patched_seen: HashMap::new(),
+                vpn: None,
+                relay_egress: None,
+                last: None,
+                dns_probe: (false, false),
+                carrier_set_proxy: false,
+            };
+            (ctx, rx)
+        };
+
+        let (mut ctx_failed, rx_failed) = make_ctx(ProxyVarCarry::PatchFailed, false);
+        enable_local_proxy(&mut ctx_failed);
+        let logs_failed: Vec<String> = rx_failed
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Log(_, msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            logs_failed.iter().any(|m| m.contains("сначала нужно успешно применить патч")),
+            "{logs_failed:?}"
+        );
+        assert!(
+            !logs_failed.iter().any(|m| m.contains("нет места для переменной прокси")),
+            "{logs_failed:?}"
+        );
+
+        let (mut ctx_missing, rx_missing) = make_ctx(ProxyVarCarry::MissingInBinary, false);
+        enable_local_proxy(&mut ctx_missing);
+        let logs_missing: Vec<String> = rx_missing
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Log(_, msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            logs_missing.iter().any(|m| m.contains("нет места для переменной прокси")),
+            "{logs_missing:?}"
+        );
     }
 }

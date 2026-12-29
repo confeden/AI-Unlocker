@@ -1539,6 +1539,10 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
                 app.main_view.web.repair(ui.ctx());
             }
         }
+        Some(Action::OpenMacAppManagement) => {
+            #[cfg(target_os = "macos")]
+            crate::macos::open_app_management_settings();
+        }
         None => {}
     }
     if copy {
@@ -4083,6 +4087,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            macos_app_management_blocked: false,
             relay_egress: None,
         };
         let mut app = App {
@@ -4201,6 +4206,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            macos_app_management_blocked: false,
             relay_egress: None,
         };
         let mut app = App {
@@ -4329,6 +4335,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            macos_app_management_blocked: false,
             relay_egress: None,
         };
         let mut paid_activation = super::super::paid_activation::PaidActivation::default();
@@ -4596,6 +4603,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            macos_app_management_blocked: false,
             relay_egress: None,
         };
         let main_view = ViewState::default();
@@ -4876,6 +4884,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            macos_app_management_blocked: false,
             relay_egress: None,
         };
         let mut main_view = ViewState::default();
@@ -5393,6 +5402,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            macos_app_management_blocked: false,
             relay_egress: None,
         };
         let mut app = App {
@@ -5975,6 +5985,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            macos_app_management_blocked: false,
             relay_egress: None,
         });
         let _ = run_card(&mut app, Vec::new(), 0.2);
@@ -6090,6 +6101,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            macos_app_management_blocked: false,
             relay_egress: None,
         });
         let _ = run_card(&mut app, Vec::new(), 0.2);

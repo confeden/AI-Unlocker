@@ -800,6 +800,10 @@ impl App {
                     self.toast = Some((e, std::time::Instant::now()));
                 }
             }
+            Action::OpenMacAppManagement => {
+                #[cfg(target_os = "macos")]
+                crate::macos::open_app_management_settings();
+            }
         }
     }
 

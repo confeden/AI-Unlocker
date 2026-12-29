@@ -69,18 +69,66 @@ pub struct Elevated {
     pub proxy_var_retryable: bool,
 }
 
-/// Whether patching `inst` needs root: a directory the patch writes into
-/// refuses this user. Never for root itself, and never on Windows, where the
-/// window is elevated already.
-pub fn needs_root(inst: &Path) -> bool {
+/// Outcome of probing whether this process may write into an install directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteAccess {
+    Allowed,
+    NeedsRoot,
+    AppManagementBlocked,
+}
+
+/// Probes how this process can write into `inst`.
+/// On macOS, `EPERM` inside an `.app` bundle is TCC App Management, which
+/// cannot be bypassed by `root` via `osascript`; POSIX `EACCES` still needs root.
+pub fn write_access(inst: &Path) -> WriteAccess {
     #[cfg(target_os = "windows")]
     {
         let _ = inst;
-        false
+        WriteAccess::Allowed
     }
     #[cfg(not(target_os = "windows"))]
     {
-        !crate::utils::is_admin() && written_dirs(inst).iter().any(|d| !can_write(d))
+        let mut saw_needs_root = false;
+        for d in written_dirs(inst) {
+            match probe_dir_access(&d) {
+                WriteAccess::AppManagementBlocked => return WriteAccess::AppManagementBlocked,
+                WriteAccess::NeedsRoot => saw_needs_root = true,
+                WriteAccess::Allowed => {}
+            }
+        }
+        if !crate::utils::is_admin() && saw_needs_root {
+            WriteAccess::NeedsRoot
+        } else {
+            WriteAccess::Allowed
+        }
+    }
+}
+
+/// Whether patching `inst` needs root: a directory the patch writes into
+/// refuses this user. Never for root itself, never on Windows (already elevated),
+/// and never for macOS TCC App Management (`EPERM`), which root cannot bypass.
+pub fn needs_root(inst: &Path) -> bool {
+    write_access(inst) == WriteAccess::NeedsRoot
+}
+
+/// Whether macOS TCC App Management blocks writing into `inst`'s `.app` bundle.
+#[allow(dead_code)]
+pub fn is_app_management_blocked(inst: &Path) -> bool {
+    write_access(inst) == WriteAccess::AppManagementBlocked
+}
+
+#[cfg(not(target_os = "windows"))]
+fn classify_write_error(dir: &Path, raw_os_error: Option<i32>, kind: std::io::ErrorKind) -> WriteAccess {
+    #[cfg(target_os = "macos")]
+    if raw_os_error == Some(libc::EPERM) && crate::macos::bundle_of(dir).is_some() {
+        return WriteAccess::AppManagementBlocked;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (dir, raw_os_error);
+    if kind == std::io::ErrorKind::PermissionDenied {
+        WriteAccess::NeedsRoot
+    } else {
+        WriteAccess::Allowed
     }
 }
 
@@ -107,11 +155,11 @@ fn written_dirs(inst: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Asked by trying, not by mode bits: ACLs, read-only mounts and ownership all
-/// answer the same question the rename will ask. Only a refusal counts - any
-/// other failure is left for the patch itself to report.
+/// Asked by trying, not by mode bits: ACLs, read-only mounts, macOS TCC App
+/// Management, and ownership all answer the same question the rename will ask.
+/// Only a refusal counts - any other failure is left for the patch itself to report.
 #[cfg(not(target_os = "windows"))]
-fn can_write(dir: &Path) -> bool {
+fn probe_dir_access(dir: &Path) -> WriteAccess {
     let probe = dir.join(format!(".ag_write_probe_{}", std::process::id()));
     match std::fs::OpenOptions::new()
         .write(true)
@@ -120,9 +168,9 @@ fn can_write(dir: &Path) -> bool {
     {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
-            true
+            WriteAccess::Allowed
         }
-        Err(e) => e.kind() != std::io::ErrorKind::PermissionDenied,
+        Err(e) => classify_write_error(dir, e.raw_os_error(), e.kind()),
     }
 }
 
@@ -209,6 +257,7 @@ pub fn patch_as_root(inst: &Path) -> Result<Elevated, String> {
         }
     })?;
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     let parsed = parse_report(&stdout);
     match (out.status.code(), parsed) {
         (Some(0), Ok(done)) => Ok(done),
@@ -220,11 +269,16 @@ pub fn patch_as_root(inst: &Path) -> Result<Elevated, String> {
             "окно запроса пароля недоступно. Выполните в терминале: {}",
             manual_command(inst)
         )),
-        (code, _) => Err(format!(
-            "патч от имени root не удался (код {}): {}",
-            code.map_or("—".to_string(), |c| c.to_string()),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
+        (code, _) => {
+            if let Some(msg) = parse_osascript_error(&stderr) {
+                return Err(msg);
+            }
+            Err(format!(
+                "патч от имени root не удался (код {}): {}",
+                code.map_or("—".to_string(), |c| c.to_string()),
+                stderr.trim()
+            ))
+        }
     }
 }
 
@@ -265,6 +319,28 @@ pub fn run_helper(arg: Option<String>) -> ! {
 
 fn one_line(s: &str) -> String {
     s.replace(['\n', '\r', '\t'], " ")
+}
+
+/// Strips AppleScript's `0:289: execution error: ... (1)` wrapper and our
+/// helper's `ERR ` / `ERR\t` prefix when `osascript` relays a failed command.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn parse_osascript_error(stderr: &str) -> Option<String> {
+    let idx = stderr.find("execution error:")?;
+    let mut msg = stderr[idx + "execution error:".len()..].trim();
+    if msg.ends_with(')') {
+        if let Some(open) = msg.rfind('(') {
+            let code = &msg[open + 1..msg.len() - 1];
+            if !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()) {
+                msg = msg[..open].trim_end();
+            }
+        }
+    }
+    if msg == "ERR" {
+        msg = "";
+    } else if let Some(rest) = msg.strip_prefix("ERR\t").or_else(|| msg.strip_prefix("ERR ")) {
+        msg = rest.trim_start();
+    }
+    (!msg.is_empty()).then(|| msg.to_string())
 }
 
 /// The helper's lines back into a result. `Err("")` when it said nothing at
@@ -315,6 +391,7 @@ pub fn unpatch_as_root(inst: &Path) -> Result<Reverted, String> {
             format!("pkexec не запустился: {e}")
         }
     })?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
     match (
         out.status.code(),
         parse_reverted(&String::from_utf8_lossy(&out.stdout)),
@@ -325,11 +402,16 @@ pub fn unpatch_as_root(inst: &Path) -> Result<Reverted, String> {
             "окно запроса пароля недоступно. Выполните в терминале: {}",
             manual_command_for(UNPATCH_ROOT_FLAG, inst)
         )),
-        (code, _) => Err(format!(
-            "снятие патча от имени root не удалось (код {}): {}",
-            code.map_or("—".to_string(), |c| c.to_string()),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
+        (code, _) => {
+            if let Some(msg) = parse_osascript_error(&stderr) {
+                return Err(msg);
+            }
+            Err(format!(
+                "снятие патча от имени root не удалось (код {}): {}",
+                code.map_or("—".to_string(), |c| c.to_string()),
+                stderr.trim()
+            ))
+        }
     }
 }
 
@@ -429,5 +511,19 @@ mod tests {
     #[test]
     fn the_manual_command_survives_a_quote_in_the_path() {
         assert_eq!(shell_quote("/opt/it's here"), "'/opt/it'\\''s here'");
+    }
+
+    #[test]
+    fn osascript_stderr_extracts_clean_err_message() {
+        let raw = "0:289: execution error: ERR language_server: Operation not permitted (os error 1). macOS запретил изменить приложение\n(1)";
+        assert_eq!(
+            parse_osascript_error(raw).as_deref(),
+            Some("language_server: Operation not permitted (os error 1). macOS запретил изменить приложение")
+        );
+        assert_eq!(
+            parse_osascript_error("0:42: execution error: ERR\tСигнатура не найдена (1)").as_deref(),
+            Some("Сигнатура не найдена")
+        );
+        assert_eq!(parse_osascript_error("pkexec: Permission denied"), None);
     }
 }

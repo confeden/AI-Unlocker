@@ -298,6 +298,26 @@ pub fn kill_processes(exact_path: Option<&Path>, name_patterns: &[&str]) {
     }
 }
 
+/// System Settings deep link for Privacy & Security > App Management.
+pub const APP_MANAGEMENT_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles";
+
+pub fn open_app_management_settings() {
+    crate::utils::open_url(APP_MANAGEMENT_SETTINGS_URL);
+}
+
+/// Actionable explanation when macOS App Management (TCC) blocks modifying a
+/// signed `.app` bundle. Uses ASCII `>` instead of `→` so fallback fonts never
+/// render a missing-glyph box.
+pub fn app_management_blocked_message(path: &Path) -> String {
+    let _ = path;
+    "macOS запретил изменять приложение (защита «Управление приложениями», даже с паролем администратора): \
+     Системные настройки > Конфиденциальность и безопасность > Управление приложениями > \
+     нажмите «+», выберите «AI Unlocker» и включите тумблер (если уже есть после обновления — \
+     выключите и включите снова; при запуске из консоли включите Терминал), затем перезапустите AI Unlocker (Cmd+Q) и повторите"
+        .to_string()
+}
+
 /// The hint for a write into a bundle that macOS refused. Since Ventura a
 /// signed app's bundle is protected: only a process with «Управление
 /// приложениями» (App Management) may change it, even when the files are the
@@ -306,12 +326,7 @@ pub fn app_management_hint(path: &Path, err: &str) -> String {
     if bundle_of(path).is_some()
         && (err.contains("Operation not permitted") || err.contains("os error 1)"))
     {
-        format!(
-            "{err}. macOS не дал изменить приложение: Системные настройки → \
-             Конфиденциальность и безопасность → Управление приложениями → \
-             включите Терминал (или программу, из которой запущен разблокировщик), \
-             затем повторите"
-        )
+        format!("{err}. {}", app_management_blocked_message(path))
     } else {
         err.to_string()
     }
@@ -588,5 +603,23 @@ mod tests {
             Some(PathBuf::from("/Applications/Antigravity.app"))
         );
         assert_eq!(bundle_of(Path::new("/Users/x/.gemini/bin/agy")), None);
+    }
+
+    #[test]
+    fn app_management_hint_names_ai_unlocker_without_missing_arrow_glyph() {
+        let p = Path::new("/Applications/Antigravity.app/Contents/Resources/bin/language_server");
+        let hinted = app_management_hint(p, "Operation not permitted (os error 1)");
+        assert!(hinted.contains("AI Unlocker"), "{hinted}");
+        assert!(hinted.contains("Управление приложениями"), "{hinted}");
+        assert!(!hinted.contains('→'), "{hinted}");
+        assert_eq!(
+            app_management_hint(p, "Permission denied (os error 13)"),
+            "Permission denied (os error 13)"
+        );
+        let non_bundle = Path::new("/Users/x/.gemini/bin/agy");
+        assert_eq!(
+            app_management_hint(non_bundle, "Operation not permitted (os error 1)"),
+            "Operation not permitted (os error 1)"
+        );
     }
 }
