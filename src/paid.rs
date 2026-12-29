@@ -886,11 +886,17 @@ fn decode_chunked_body(mut src: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             return Ok(out);
         }
-        if src.len() < size + 2 {
+        let Some(body_end) = size.checked_add(2) else {
+            return Err("Некорректный chunked-ответ Витрины".into());
+        };
+        if src.len() < body_end {
             return Err("Неполный ответ Витрины".into());
         }
+        if &src[size..body_end] != b"\r\n" {
+            return Err("Некорректный chunked-ответ Витрины".into());
+        }
         out.extend_from_slice(&src[..size]);
-        src = &src[size + 2..];
+        src = &src[body_end..];
     }
 }
 
@@ -5860,6 +5866,23 @@ mod tests {
             normalize_connect_pin("1234abcd").unwrap_err(),
             "Код не найден, проверьте корректность (8 цифр)"
         );
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_invalid_chunks() {
+        for size in [usize::MAX, usize::MAX - 1] {
+            let body = format!("{size:x}\r\nx\r\n0\r\n\r\n");
+            assert!(decode_chunked_body(body.as_bytes()).is_err());
+        }
+        assert!(decode_chunked_body(b"1\r\nx!!0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"3\r\nab").is_err());
+        assert!(decode_chunked_body(b"3\r\nabc\r").is_err());
+    }
+
+    #[test]
+    fn decode_chunked_body_accepts_extensions_and_multiple_chunks() {
+        let body = b"5;ext=1\r\nhello\r\n3;foo\r\nabc\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(body).unwrap(), b"helloabc");
     }
 
     #[test]
