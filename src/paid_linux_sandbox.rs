@@ -1,4 +1,4 @@
-//! Linux PAID launch isolation. The sandbox has loopback and one PAID socket.
+//! Linux PAID launch isolation. Desktop apps can also use the session audio server.
 
 use crate::paid::PaidApp;
 use std::ffi::OsString;
@@ -126,6 +126,41 @@ fn bind(command: &mut Command, source: &Path, dest: &Path, read_only: bool) {
         .arg(dest);
 }
 
+fn configure_audio(command: &mut Command, app: PaidApp, runtime: &Path) {
+    use std::os::unix::fs::MetadataExt;
+
+    // Never inherit a host server address, even when there is no local socket.
+    command.args(["--unsetenv", "PULSE_SERVER"]);
+    if !crate::paid_linux::APPS.contains(&app) || crate::paid_linux::is_cli(app) {
+        return;
+    }
+    let uid = unsafe { libc::geteuid() };
+    let pulse = runtime.join("pulse");
+    let native = pulse.join("native");
+    let private_dir = fs::symlink_metadata(&pulse)
+        .is_ok_and(|m| m.is_dir() && m.uid() == uid && (m.mode() & 0o022) == 0);
+    if !private_dir {
+        return;
+    }
+    let owned_socket =
+        fs::symlink_metadata(&native).is_ok_and(|m| m.file_type().is_socket() && m.uid() == uid);
+    if !owned_socket {
+        return;
+    }
+    command.args(["--perms", "0700", "--dir", "/run/agunlocker-paid/pulse"]);
+    bind(
+        command,
+        &native,
+        Path::new("/run/agunlocker-paid/pulse/native"),
+        true,
+    );
+    command.args([
+        "--setenv",
+        "PULSE_SERVER",
+        "unix:/run/agunlocker-paid/pulse/native",
+    ]);
+}
+
 fn sandbox_command(app: PaidApp, session: &mut Session, socket: &Path) -> io::Result<Command> {
     let mut command = Command::new(BWRAP);
     let home = fs::canonicalize(
@@ -243,7 +278,6 @@ fn sandbox_command(app: PaidApp, session: &mut Session, socket: &Path) -> io::Re
         "WAYLAND_SOCKET",
         "SSH_AUTH_SOCK",
         "WSL_INTEROP",
-        "PULSE_SERVER",
         "VSCODE_IPC_HOOK_CLI",
         "GIT_ASKPASS",
         "GTK_USE_PORTAL",
@@ -260,6 +294,7 @@ fn sandbox_command(app: PaidApp, session: &mut Session, socket: &Path) -> io::Re
     ] {
         command.args(["--unsetenv", key]);
     }
+    configure_audio(&mut command, app, &runtime);
     if !crate::paid_linux::is_cli(app) {
         let display = std::env::var_os("WAYLAND_DISPLAY")
             .filter(|display| !display.is_empty())
@@ -556,6 +591,98 @@ with socket.socket(socket.AF_UNIX) as client:
             .success();
         assert!(success);
         echo.join().unwrap();
+    }
+
+    fn audio_temp(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "agunlocker-audio-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    fn audio_args(app: PaidApp, runtime: &Path) -> Vec<String> {
+        let mut command = Command::new(BWRAP);
+        configure_audio(&mut command, app, runtime);
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn desktop_audio_binds_only_the_session_socket() {
+        let runtime = audio_temp("desktop");
+        let pulse = runtime.join("pulse");
+        fs::DirBuilder::new().mode(0o755).create(&pulse).unwrap();
+        let native = pulse.join("native");
+        let _listener = UnixListener::bind(&native).unwrap();
+        for app in crate::paid_linux::APPS {
+            let args = audio_args(app, &runtime);
+            if matches!(
+                app,
+                PaidApp::AntigravityCli | PaidApp::ClaudeCode | PaidApp::CodexCli
+            ) {
+                assert_eq!(args, ["--unsetenv", "PULSE_SERVER"]);
+            } else {
+                assert_eq!(
+                    args,
+                    [
+                        "--unsetenv",
+                        "PULSE_SERVER",
+                        "--perms",
+                        "0700",
+                        "--dir",
+                        "/run/agunlocker-paid/pulse",
+                        "--ro-bind",
+                        native.to_str().unwrap(),
+                        "/run/agunlocker-paid/pulse/native",
+                        "--setenv",
+                        "PULSE_SERVER",
+                        "unix:/run/agunlocker-paid/pulse/native",
+                    ]
+                );
+            }
+        }
+        fs::remove_dir_all(&runtime).unwrap();
+    }
+
+    #[test]
+    fn missing_file_or_symlink_never_exposes_audio() {
+        use std::os::unix::fs::symlink;
+        let runtime = audio_temp("invalid");
+        let pulse = runtime.join("pulse");
+        let native = pulse.join("native");
+        let check = || {
+            assert_eq!(
+                audio_args(PaidApp::AntigravityDesktop, &runtime),
+                ["--unsetenv", "PULSE_SERVER"]
+            )
+        };
+        check();
+        fs::DirBuilder::new().mode(0o700).create(&pulse).unwrap();
+        fs::write(&native, b"not a socket").unwrap();
+        check();
+        fs::remove_file(&native).unwrap();
+        let target = runtime.join("other");
+        fs::create_dir(&target).unwrap();
+        let _listener = UnixListener::bind(target.join("native")).unwrap();
+        symlink(target.join("native"), &native).unwrap();
+        check();
+        fs::remove_file(&native).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let _socket = UnixListener::bind(&native).unwrap();
+        fs::set_permissions(&pulse, fs::Permissions::from_mode(0o770)).unwrap();
+        check();
+        fs::remove_file(&native).unwrap();
+        fs::remove_dir(&pulse).unwrap();
+        symlink(&target, &pulse).unwrap();
+        check();
+        fs::remove_dir_all(&runtime).unwrap();
     }
 
     #[test]
