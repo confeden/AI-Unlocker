@@ -215,7 +215,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 98 = Add VS Code telemetry domain filtering, VS Code Crashpad relay hygiene, and CodexVscode PAID proxy allowlist.
 /// 99 = Allow quotty.exe through PAID loopback proxy strictly for active quota hosts (chatgpt.com, api.anthropic.com on :443).
 /// 100 = Ignore post-client-EOF upstream teardown errors in tls_pump and avoid blaming PAID servers for client/tunnel drops.
-pub const RELAY_VERSION: u32 = 100;
+/// 101 = Require consecutive silent closes before benching a route (higher threshold for proven Kind::Group with open tunnels).
+pub const RELAY_VERSION: u32 = 101;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.

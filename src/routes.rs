@@ -239,6 +239,13 @@ const SILENT_STEPS: [Duration; 2] = [Duration::from_secs(2 * 60), Duration::from
 /// text, which is the same answer - the route does not reach Google.
 const SILENT_MAX_BYTES: u64 = 64;
 
+/// Consecutive silent closes required before benching a route. One abandoned
+/// preconnect or transient upstream reset must not throw a live pool off the
+/// table and force the client onto a region-refused path.
+const SILENT_CLOSE_THRESHOLD: u8 = 2;
+const SILENT_CLOSE_THRESHOLD_GROUP: u8 = 3;
+const SILENT_CLOSE_THRESHOLD_PROVEN_GROUP: u8 = 5;
+
 #[derive(Clone, Copy)]
 struct Sample {
     latency: Duration,
@@ -279,9 +286,11 @@ struct Table {
     /// Until when a route that failed to open for a live connection sits last.
     stumbled: [Option<Instant>; N],
     /// Until when a route whose live tunnel went silent sits last
-    /// (`SILENT_STEPS`), and how many times in a row it did.
+    /// (`SILENT_STEPS`), how many times in a row it did, and how many
+    /// consecutive silent closes have occurred since the last tunnel with bytes.
     silent: [Option<Instant>; N],
     silent_streak: [u8; N],
+    silent_closes: [u8; N],
     /// The route the last `refresh_leader` put first, for the hysteresis.
     leader: Option<Kind>,
     /// The route that most recently opened a gate tunnel, and when.
@@ -302,6 +311,7 @@ static TABLE: Mutex<Table> = Mutex::new(Table {
     stumbled: [None; N],
     silent: [None; N],
     silent_streak: [0; N],
+    silent_closes: [0; N],
     leader: None,
     last_used: None,
     context: 0,
@@ -412,6 +422,7 @@ pub fn credit(kind: Kind) {
         t.stumbled[i] = None;
         t.silent[i] = None;
         t.silent_streak[i] = 0;
+        t.silent_closes[i] = 0;
     }
 }
 
@@ -561,6 +572,7 @@ pub fn set_context(fingerprint: u64) -> bool {
         t.stumbled = [None; N];
         t.silent = [None; N];
         t.silent_streak = [0; N];
+        t.silent_closes = [0; N];
         (
             t.penalised[g],
             t.streak[g],
@@ -984,21 +996,31 @@ fn end_gate_connection() {
     let tunnel = SERVING.with(|s| s.borrow_mut().take().and_then(|s| s.tunnel));
     let Some(id) = tunnel else { return };
     let mut went_silent = None;
+    let mut carried_bytes = None;
     if let Ok(mut list) = TUNNELS.lock() {
         if let Some(t) = list.iter_mut().find(|t| t.id == id) {
             t.closed = Some(Instant::now());
             t.client = None;
             t.upstream = None;
             let (to_client, to_upstream) = t.activity.bytes();
-            if is_silent(to_client, to_upstream) && t.answered_at.is_none() {
-                went_silent = Some(t.kind);
+            let kind = t.kind;
+            if to_client >= SILENT_MAX_BYTES {
+                carried_bytes = Some(kind);
+            } else if is_silent(to_client, to_upstream) && t.answered_at.is_none() {
+                let active_open = list
+                    .iter()
+                    .filter(|other| other.closed.is_none() && other.kind == kind)
+                    .count();
+                went_silent = Some((kind, active_open));
             }
         }
         prune(&mut list);
     }
     // After `TUNNELS` is released: the two locks are never held together (G30).
-    if let Some(kind) = went_silent {
-        if let Some(bench) = silence(kind, live_answer(kind).is_some()) {
+    if let Some(kind) = carried_bytes {
+        note_tunnel_bytes(kind);
+    } else if let Some((kind, active_open)) = went_silent {
+        if let Some(bench) = note_silent_close(kind, live_answer(kind).is_some(), active_open) {
             note(&format!(
                 "{}: соединение открылось, но Google не ответил ни байта — маршрут отложен на {} мин, следующие соединения идут другим путём",
                 kind.label(),
@@ -1006,6 +1028,46 @@ fn end_gate_connection() {
             ));
         }
     }
+}
+
+/// Resets the consecutive silent-close counter when a tunnel receives real server bytes.
+fn note_tunnel_bytes(kind: Kind) {
+    if let Ok(mut t) = TABLE.lock() {
+        t.silent_closes[kind.index()] = 0;
+    }
+}
+
+fn silent_threshold(kind: Kind, is_proven: bool, active_open: usize) -> u8 {
+    if kind == Kind::Group {
+        if is_proven && active_open > 0 {
+            SILENT_CLOSE_THRESHOLD_PROVEN_GROUP
+        } else {
+            SILENT_CLOSE_THRESHOLD_GROUP
+        }
+    } else {
+        SILENT_CLOSE_THRESHOLD
+    }
+}
+
+/// Counts one silent tunnel close and benches `kind` only after enough consecutive
+/// silent closes without real bytes in between.
+fn note_silent_close(kind: Kind, streaming: bool, active_open: usize) -> Option<Duration> {
+    let mut t = TABLE.lock().ok()?;
+    let i = kind.index();
+    if penalised(&t.penalised, kind) || penalised(&t.silent, kind) {
+        return None;
+    }
+    if streaming || t.ok_at[i].is_some_and(|ok| ok.elapsed() < PROOF_PROTECTS_FOR) {
+        t.silent_closes[i] = 0;
+        return None;
+    }
+    let threshold = silent_threshold(kind, proven(&t.ok_at, &t.bad_at, kind), active_open);
+    t.silent_closes[i] = t.silent_closes[i].saturating_add(1);
+    if t.silent_closes[i] < threshold {
+        return None;
+    }
+    t.silent_closes[i] = 0;
+    silence_locked(&mut t, kind)
 }
 
 /// A tunnel the client spoke into and got nothing - or next to nothing - back
@@ -1029,6 +1091,11 @@ fn silence(kind: Kind, streaming: bool) -> Option<Duration> {
     if streaming || t.ok_at[i].is_some_and(|ok| ok.elapsed() < PROOF_PROTECTS_FOR) {
         return None;
     }
+    silence_locked(&mut t, kind)
+}
+
+fn silence_locked(t: &mut Table, kind: Kind) -> Option<Duration> {
+    let i = kind.index();
     let step = (t.silent_streak[i] as usize).min(SILENT_STEPS.len() - 1);
     let bench = SILENT_STEPS[step];
     t.silent_streak[i] = t.silent_streak[i].saturating_add(1);
@@ -1794,6 +1861,44 @@ mod tests {
             t.silent_streak[Kind::Relay.index()] = 5;
         }
         assert_eq!(silence(Kind::Relay, false), Some(SILENT_STEPS[1]));
+    }
+
+    #[test]
+    fn single_silent_close_does_not_bench_group_and_bytes_reset_counter() {
+        let _turn = turn();
+        set_context(0x6670);
+        // Two silent closes below Group threshold (3) do not bench.
+        assert_eq!(note_silent_close(Kind::Group, false, 0), None);
+        assert_eq!(note_silent_close(Kind::Group, false, 0), None);
+        // Receiving real bytes resets the counter.
+        note_tunnel_bytes(Kind::Group);
+        assert_eq!(note_silent_close(Kind::Group, false, 0), None);
+        assert_eq!(note_silent_close(Kind::Group, false, 0), None);
+        // Third consecutive silent close benches Group.
+        assert_eq!(note_silent_close(Kind::Group, false, 0), Some(SILENT_STEPS[0]));
+    }
+
+    #[test]
+    fn proven_group_with_open_tunnels_requires_higher_silent_burst() {
+        let _turn = turn();
+        set_context(0x6671);
+        if let Ok(mut t) = TABLE.lock() {
+            // Mark Group as proven, older than PROOF_PROTECTS_FOR so protection lapsed.
+            t.ok_at[Kind::Group.index()] = Some(Instant::now() - PROOF_PROTECTS_FOR - Duration::from_secs(10));
+        }
+        for _ in 0..(SILENT_CLOSE_THRESHOLD_PROVEN_GROUP - 1) {
+            assert_eq!(note_silent_close(Kind::Group, false, 2), None);
+        }
+        assert_eq!(note_silent_close(Kind::Group, false, 2), Some(SILENT_STEPS[0]));
+    }
+
+    #[test]
+    fn consecutive_silent_closes_bench_dead_route() {
+        let _turn = turn();
+        set_context(0x6672);
+        assert_eq!(note_silent_close(Kind::Relay, false, 0), None);
+        assert_eq!(note_silent_close(Kind::Relay, false, 0), Some(SILENT_STEPS[0]));
+        assert_eq!(note_silent_close(Kind::Relay, false, 0), None);
     }
 
     #[test]
