@@ -1353,27 +1353,45 @@ pub fn remove_paid_proxy_env() -> Result<bool, String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn shell_block_preserves_the_session_proxy_and_exports_the_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "ag-{}-{}",
+            crate::paid::next_conn_id(),
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let conf = dir.join("user's config");
+        let session = "http://127.0.0.1:43210";
+        fs::write(&conf, format!("{}=http://127.0.0.1:53129\n", PROXY_ENV_VAR)).unwrap();
+        let old = format!("before\n{SHELL_BEGIN}\nold\n{SHELL_END}\nafter\n");
+        let block = shell_block(&conf);
+        let updated = rewrite_shell_block(&old, Some(&block)).unwrap();
+        assert_eq!(updated, format!("before\n{block}after\n"));
+        assert_eq!(rewrite_shell_block(&updated, Some(&block)), None);
+        let run = |inherited: Option<&str>| -> String {
+            let script = format!(
+                "{}\n/bin/sh -c 'printf \"%s\" \"${{AG_LS_PROXY-}}\"'",
+                block
+            );
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-euc").arg(&script).env_clear();
+            if let Some(v) = inherited {
+                cmd.env(PROXY_ENV_VAR, v);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout).to_string()
+        };
+        assert_eq!(run(Some(session)), session);
+        assert_eq!(run(Some("")), "http://127.0.0.1:53129");
+        assert_eq!(run(None), "http://127.0.0.1:53129");
+        fs::remove_file(&conf).unwrap();
+        assert_eq!(run(None), "");
+        assert_eq!(run(Some(session)), session);
         fs::remove_dir(&dir).unwrap();
     }
-
-    #[test]
-    fn free_listener_cleanup_leaves_the_paid_proxy_alone() {
-        let url = "http://127.0.0.1:53129";
-        assert_eq!(
-            proxy_cleanup(Some("http://127.0.0.1:53130"), url),
-            ProxyCleanup::Keep
-        );
-        assert_eq!(
-            proxy_cleanup(Some("http://127.0.0.1:53129/"), url),
-            ProxyCleanup::Current
-        );
-        assert_eq!(
-            proxy_cleanup(Some("socks5://127.0.0.1:53129x"), url),
-            ProxyCleanup::Keep
-        );
-        assert_eq!(proxy_cleanup(None, url), ProxyCleanup::Legacy);
-    }
-
     /// The shell block is added once, is idempotent, keeps the user's own lines
     /// and comes out again exactly as it went in.
     #[test]
@@ -1411,6 +1429,24 @@ mod tests {
             "a commented-out setting is not a setting"
         );
         assert_eq!(proxy_setting_in("{}"), None);
+    }
+
+    #[test]
+    fn free_listener_cleanup_leaves_the_paid_proxy_alone() {
+        let url = "http://127.0.0.1:53129";
+        assert_eq!(
+            proxy_cleanup(Some("http://127.0.0.1:53130"), url),
+            ProxyCleanup::Keep
+        );
+        assert_eq!(
+            proxy_cleanup(Some("http://127.0.0.1:53129/"), url),
+            ProxyCleanup::Current
+        );
+        assert_eq!(
+            proxy_cleanup(Some("socks5://127.0.0.1:53129x"), url),
+            ProxyCleanup::Keep
+        );
+        assert_eq!(proxy_cleanup(None, url), ProxyCleanup::Legacy);
     }
 
     /// Our own listener in the settings file is not a foreign proxy.
