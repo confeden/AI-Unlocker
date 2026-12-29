@@ -774,6 +774,17 @@ pub fn headline(f: &Facts) -> Headline {
                 ),
                 action: None,
             },
+            crate::ls_log::OverloadKind::GenerationError => Headline {
+                tone: Tone::Action,
+                title: "Сбой генерации ответа модели".into(),
+                detail: format!(
+                    "Запрос дошёл до Google, но Antigravity отклонил некорректный ответ модели \
+                     после нескольких попыток (generation error){which} — {}. Анлокер и PAID тут \
+                     ни при чём. Повторите запрос, немного измените формулировку или выберите другую модель.",
+                    ago_text(*ago)
+                ),
+                action: None,
+            },
         };
     }
 
@@ -1783,6 +1794,37 @@ mod tests {
         };
         let h_ok = headline(&answered);
         assert_eq!(h_ok.tone, Tone::Ok);
+    }
+
+    #[test]
+    fn a_generation_error_explains_model_output_discard_and_clears_after_answer() {
+        let gen_err = Facts {
+            overloaded: Some((
+                secs(30),
+                crate::ls_log::OverloadKind::GenerationError,
+                String::new(),
+            )),
+            answer: Some(secs(900)),
+            ..working()
+        };
+        let h = headline(&gen_err);
+        assert_eq!(h.tone, Tone::Action);
+        assert_eq!(h.title, "Сбой генерации ответа модели");
+        assert!(h.detail.contains("generation error"), "{}", h.detail);
+        assert!(h.detail.contains("PAID"), "{}", h.detail);
+        assert_eq!(h.action, None);
+
+        let answered = Facts {
+            answer: Some(secs(10)),
+            ..gen_err.clone()
+        };
+        assert_eq!(headline(&answered).tone, Tone::Ok);
+
+        let dropped = Facts {
+            dropped: Some(secs(5)),
+            ..gen_err
+        };
+        assert_ne!(headline(&dropped).title, "Сбой генерации ответа модели");
     }
 
     #[test]

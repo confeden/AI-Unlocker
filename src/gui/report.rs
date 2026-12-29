@@ -99,6 +99,9 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
             crate::ls_log::OverloadKind::NotFound404 => {
                 "Ошибка 404 от Google (сущность или модель не найдена на сервере Google"
             }
+            crate::ls_log::OverloadKind::GenerationError => {
+                "Сбой генерации ответа модели (generation error"
+            }
         };
         let _ = writeln!(
             out,

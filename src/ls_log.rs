@@ -123,6 +123,11 @@ const SERVER_500: &str = "internal (code 500)";
 /// (e.g. transient shard/cache/model miss on `daily-cloudcode-pa`, G109).
 /// Distinct from proxy `CONNECT 404` (which never carries Google's RPC status).
 const NOT_FOUND_404: &str = "not_found (code 404)";
+/// Antigravity's AgentExecutor discarded the model's output after exhausting retries
+/// (`agent executor error: generating and executing: A response attempt was discarded
+/// due to a generation error`). Requests reached Google (valid `ResponseID`s precede it),
+/// so this is a model-generation / output-validation fault, not a bypass or PAID outage.
+const GENERATION_ERROR: &str = "discarded due to a generation error";
 const OVERLOAD_MODEL: &[u8] = b"for model ";
 
 /// The account's credentials stopped being accepted: `UNAUTHENTICATED (code
@@ -767,6 +772,7 @@ pub enum OverloadKind {
     MessageTooLarge { bytes: u64, limit_mb: String },
     Safety,
     NotFound404,
+    GenerationError,
 }
 
 /// The newest non-regional request rejection a client log carries.
@@ -812,6 +818,8 @@ fn overload_kind(line: &[u8]) -> Option<OverloadKind> {
         Some(OverloadKind::Safety)
     } else if contains_ci(line, NOT_FOUND_404.as_bytes()) {
         Some(OverloadKind::NotFound404)
+    } else if contains_ci(line, GENERATION_ERROR.as_bytes()) {
+        Some(OverloadKind::GenerationError)
     } else {
         None
     }
@@ -2095,6 +2103,10 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
             overload_kind(b"proxyconnect tcp: HTTP 404 Not Found"),
             None
         );
+        assert_eq!(
+            overload_kind(b"E1229 22:18:53.664793  551372 errorreport.go:271] agent executor error: generating and executing: A response attempt was discarded due to a generation error"),
+            Some(OverloadKind::GenerationError)
+        );
     }
 
     #[test]
@@ -2183,6 +2195,42 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
         assert_eq!(o.count, 1);
         let se = h.server_errors.expect("404 counted as server_error");
         assert_eq!(se.count, 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn generation_error_is_recorded_without_counting_as_http_server_error() {
+        let Some(now) = crate::utils::local_clock() else {
+            return;
+        };
+        if now.second_of_day < 3600 {
+            return;
+        }
+        let sod = now.second_of_day - 45;
+        let stamp = format!(
+            "ERROR: logging before google.Init: E{:02}{:02} {:02}:{:02}:{:02}.664793  551372 errorreport.go:271] ",
+            now.month,
+            now.day,
+            sod / 3600,
+            (sod / 60) % 60,
+            sod % 60
+        );
+        let path = temp_log("generation-error");
+        append(
+            &path,
+            &format!(
+                "{stamp}agent executor error: generating and executing: A response attempt was discarded due to a generation error\n",
+            ),
+        );
+        let h = history(
+            std::slice::from_ref(&path),
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+        );
+        let o = h.overloaded.expect("generation error inside recent window");
+        assert_eq!(o.kind, OverloadKind::GenerationError);
+        assert_eq!(o.count, 1);
+        assert!(h.server_errors.is_none());
         let _ = fs::remove_file(&path);
     }
 
