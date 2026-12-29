@@ -843,6 +843,11 @@ fn main() {
             }
             return;
         }
+        if mode == "--deactivate-for-uninstall" {
+            let expected = env::args_os().nth(2).map(PathBuf::from);
+            std::process::exit(deactivate::uninstall(expected));
+        }
+
         if mode == "--clear-paid-mode" {
             std::process::exit(if paid_windows::disable().is_ok() { 0 } else { 1 });
         }
@@ -897,7 +902,11 @@ fn main() {
             elevate::run_helper(args.get(i + 1).cloned());
         }
         if let Some(i) = args.iter().position(|a| a == elevate::UNPATCH_ROOT_FLAG) {
-            elevate::run_unpatch_helper(args.get(i + 1).cloned());
+            elevate::run_unpatch_helper(args.get(i + 1).cloned(), false);
+        }
+        #[cfg(not(windows))]
+        if let Some(i) = args.iter().position(|a| a == elevate::DEACTIVATE_ROOT_FLAG) {
+            elevate::run_unpatch_helper(args.get(i + 1).cloned(), true);
         }
     }
 

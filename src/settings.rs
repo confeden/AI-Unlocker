@@ -242,6 +242,26 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn prepare_deactivation(&mut self) -> bool {
+        self.client_patch = false;
+        self.auto_patch = false;
+        self.patch_declined = true;
+        self.dns = false;
+        self.local_proxy = false;
+        self.group_proxy = false;
+        self.own_proxy_enabled = false;
+        self.save()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn load_for_uninstall() -> Option<Self> {
+        match read() {
+            Read::Parsed(s) => Some(s),
+            Read::Missing => Some(Self::default()),
+            Read::Broken => None,
+        }
+    }
+
     pub fn load() -> Self {
         match read() {
             Read::Parsed(s) => s,

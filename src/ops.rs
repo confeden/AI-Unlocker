@@ -1233,14 +1233,7 @@ fn run_worker(
                     ctx.busy(None);
                     continue;
                 }
-                ctx.settings.client_patch = false;
-                ctx.settings.auto_patch = false;
-                ctx.settings.patch_declined = true;
-                ctx.settings.dns = false;
-                ctx.settings.local_proxy = false;
-                ctx.settings.group_proxy = false;
-                ctx.settings.own_proxy_enabled = false;
-                if !ctx.settings.save() {
+                if !ctx.settings.prepare_deactivation() {
                     ctx.log(Level::Err, "Не удалось сохранить отключение автопатча; откат не начат.");
                     ctx.busy(None);
                     continue;
