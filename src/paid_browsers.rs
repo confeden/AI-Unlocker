@@ -16,16 +16,18 @@ pub(crate) enum Browser {
     Chrome,
     Edge,
     Yandex,
+    Vivaldi,
 }
 
 impl Browser {
-    pub(crate) const ALL: [Self; 3] = [Self::Chrome, Self::Edge, Self::Yandex];
+    pub(crate) const ALL: [Self; 4] = [Self::Chrome, Self::Edge, Self::Yandex, Self::Vivaldi];
 
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Chrome => "google-chrome",
             Self::Edge => "microsoft-edge",
             Self::Yandex => "yandex-browser",
+            Self::Vivaldi => "vivaldi",
         }
     }
 
@@ -34,6 +36,7 @@ impl Browser {
             Self::Chrome => "Chrome",
             Self::Edge => "Edge",
             Self::Yandex => "Яндекс Браузер",
+            Self::Vivaldi => "Vivaldi",
         }
     }
 
@@ -42,10 +45,15 @@ impl Browser {
             Self::Chrome => installations(PaidApp::Chrome),
             Self::Edge => installations(PaidApp::Edge),
             Self::Yandex => installed_paths(r"Yandex\YandexBrowser\Application\browser.exe", false),
+            Self::Vivaldi => installed_paths(r"Vivaldi\Application\vivaldi.exe", false),
         }
     }
 
     fn for_image(image: &Path) -> Option<Self> {
+        Self::for_image_with(image, Self::installations)
+    }
+
+    fn for_image_with(image: &Path, installations: impl FnOnce(Self) -> Vec<PathBuf>) -> Option<Self> {
         let name = image.file_name()?;
         let browser = if name.eq_ignore_ascii_case("browser.exe") {
             Self::Yandex
@@ -53,12 +61,14 @@ impl Browser {
             Self::Chrome
         } else if name.eq_ignore_ascii_case("msedge.exe") {
             Self::Edge
+        } else if name.eq_ignore_ascii_case("vivaldi.exe") {
+            Self::Vivaldi
         } else {
             return None;
         };
         // browser.exe is not unique. Require the exact installed executable.
         let actual = canonical_dedup_key(image);
-        browser.installations().iter()
+        installations(browser).iter()
             .any(|path| canonical_dedup_key(path) == actual)
             .then_some(browser)
     }
@@ -186,7 +196,10 @@ mod tests {
 
     #[test]
     fn extension_hosts_are_distinct_from_legacy_processes() {
-        assert_eq!(Browser::ALL.map(Browser::id), ["google-chrome", "microsoft-edge", "yandex-browser"]);
+        assert_eq!(
+            Browser::ALL.map(Browser::id),
+            ["google-chrome", "microsoft-edge", "yandex-browser", "vivaldi"]
+        );
         assert_eq!(Browser::for_image(Path::new(r"C:\Other\browser.exe")), None);
         assert_eq!(Browser::for_image(Path::new(r"C:\Other\firefox.exe")), None);
         assert_eq!(by_name(Path::new("browser.exe")), None);
@@ -195,6 +208,21 @@ mod tests {
                 assert_eq!(Browser::for_image(&path), Some(app));
             }
         }
+    }
+
+    #[test]
+    fn vivaldi_requires_the_installed_executable() {
+        let installed = Path::new(r"C:\Apps\Vivaldi\Application\vivaldi.exe");
+        let paths = |app| {
+            assert_eq!(app, Browser::Vivaldi);
+            vec![installed.to_path_buf()]
+        };
+        assert_eq!(
+            Browser::for_image_with(Path::new(r"C:\Apps\Vivaldi\Application\VIVALDI.EXE"), paths),
+            Some(Browser::Vivaldi)
+        );
+        assert_eq!(Browser::for_image_with(Path::new(r"C:\Other\vivaldi.exe"), paths), None);
+        assert_eq!(by_name(installed), None);
     }
 
     #[test]
