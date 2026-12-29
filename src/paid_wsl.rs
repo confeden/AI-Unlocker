@@ -25,6 +25,10 @@ const KIND_OPEN: u8 = 1;
 const KIND_DATA: u8 = 2;
 const KIND_EOF: u8 = 3;
 const KIND_CLOSE: u8 = 4;
+const KIND_ACK: u8 = 5;
+// A flow-aware peer can have two batches in flight. Only its socket reader
+// waits for credit, so a busy transfer cannot block the shared pipe.
+const ACK_BATCH: usize = 16;
 const MAX_FRAME: usize = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -136,14 +140,50 @@ fn write_frame<W: Write>(writer: &Arc<Mutex<W>>, conn_id: u32, kind: u8, payload
     guard.flush()
 }
 
-enum OutMsg {
-    Data(Vec<u8>),
-    Eof,
-}
+type Connections = Arc<Mutex<HashMap<u32, ConnHandle>>>;
 
 struct ConnHandle {
-    tx: mpsc::SyncSender<OutMsg>,
-    stream: TcpStream,
+    stream: Arc<TcpStream>,
+    tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    ack_tx: Option<mpsc::SyncSender<()>>,
+    half_done: bool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Each worker finishes once. Only the second clean finish (or any error)
+// releases the socket. A delayed worker must not evict a reused id.
+fn finish_conn(conns: &Connections, id: u32, stream: &Arc<TcpStream>, failed: bool) -> bool {
+    let mut map = lock(conns);
+    let Some(h) = map.get_mut(&id) else {
+        return false;
+    };
+    if !Arc::ptr_eq(&h.stream, stream) {
+        return false;
+    }
+    if !failed && !h.half_done {
+        h.half_done = true;
+        return true;
+    }
+    map.remove(&id);
+    drop(map);
+    let _ = stream.shutdown(Shutdown::Both);
+    true
+}
+
+// A stalled socket must never block the shared frame reader.
+fn queue_data(conns: &Connections, id: u32, payload: Vec<u8>) -> bool {
+    let mut map = lock(conns);
+    let Some(h) = map.get(&id) else { return false };
+    if h.tx.as_ref().is_some_and(|tx| tx.try_send(payload).is_ok()) {
+        return false;
+    }
+    let stream = map.remove(&id).unwrap().stream;
+    drop(map);
+    let _ = stream.shutdown(Shutdown::Both);
+    true
 }
 
 /// Runs the binary mux bridge over `reader`/`writer`, forwarding connections to `target`.
@@ -157,118 +197,239 @@ pub(crate) fn run_bridge_over<R: Read, W: Write + Send + 'static>(
     })
 }
 
+/// Single background control sender: the read loop only try_send()s ids,
+/// so a saturated reverse pipe never blocks frame processing.
+fn close_sender<W: Write + Send + 'static>(writer: Arc<Mutex<W>>) -> mpsc::SyncSender<u32> {
+    let (tx, rx) = mpsc::sync_channel::<u32>(256);
+    thread::spawn(move || {
+        while let Ok(id) = rx.recv() {
+            if write_frame(&writer, id, KIND_CLOSE, &[]).is_err() {
+                break;
+            }
+        }
+    });
+    tx
+}
+
 fn run_bridge_with<R: Read, W: Write + Send + 'static>(
     mut reader: R,
     writer: W,
     open: impl Fn(&[u8]) -> io::Result<TcpStream>,
 ) -> io::Result<()> {
     let writer = Arc::new(Mutex::new(writer));
-    let conns: Arc<Mutex<HashMap<u32, ConnHandle>>> = Arc::new(Mutex::new(HashMap::new()));
+    let conns: Connections = Arc::new(Mutex::new(HashMap::new()));
+    let closer = close_sender(Arc::clone(&writer));
+    let mut result = Ok(());
 
-    while let Some((conn_id, kind, payload)) = read_frame(&mut reader)? {
+    loop {
+        let (conn_id, kind, payload) = match read_frame(&mut reader) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        };
+
         match kind {
             KIND_OPEN => {
+                let duplicate = lock(&conns).remove(&conn_id);
+                if let Some(old) = duplicate {
+                    let _ = old.stream.shutdown(Shutdown::Both);
+                    if closer.try_send(conn_id).is_err() {
+                        result = Err(io::Error::other("WSL control channel unavailable"));
+                        break;
+                    }
+                    continue;
+                }
                 let Ok(stream) = open(&payload) else {
-                    let _ = write_frame(&writer, conn_id, KIND_CLOSE, &[]);
+                    if closer.try_send(conn_id).is_err() {
+                        result = Err(io::Error::other("WSL control channel unavailable"));
+                        break;
+                    }
                     continue;
                 };
                 let _ = stream.set_nodelay(true);
-                let Ok(mut read_stream) = stream.try_clone() else {
-                    let _ = write_frame(&writer, conn_id, KIND_CLOSE, &[]);
-                    continue;
+                let stream = Arc::new(stream);
+                let flow = payload == b"flow";
+                let (ack_tx, ack_rx) = if flow {
+                    let (tx, rx) = mpsc::sync_channel::<()>(2);
+                    (Some(tx), Some(rx))
+                } else {
+                    (None, None)
                 };
-                let Ok(mut write_stream) = stream.try_clone() else {
-                    let _ = write_frame(&writer, conn_id, KIND_CLOSE, &[]);
-                    continue;
-                };
-                let (tx, rx) = mpsc::sync_channel::<OutMsg>(64);
-                {
-                    let mut map = conns.lock().unwrap_or_else(|e| e.into_inner());
-                    map.insert(conn_id, ConnHandle { tx, stream });
-                }
+                let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
+                lock(&conns).insert(
+                    conn_id,
+                    ConnHandle {
+                        stream: Arc::clone(&stream),
+                        tx: Some(tx),
+                        ack_tx,
+                        half_done: false,
+                    },
+                );
 
-                // TCP writer thread
-                let conns_w = Arc::clone(&conns);
-                let writer_w = Arc::clone(&writer);
+                // socket writer: drains the queue, then closes our half
+                let (cw, rw, sw) = (Arc::clone(&conns), Arc::clone(&writer), Arc::clone(&stream));
                 thread::spawn(move || {
-                    for msg in rx {
-                        match msg {
-                            OutMsg::Data(data) => {
-                                if write_stream.write_all(&data).is_err() {
-                                    let _ = write_frame(&writer_w, conn_id, KIND_CLOSE, &[]);
-                                    conns_w.lock().unwrap_or_else(|e| e.into_inner()).remove(&conn_id);
-                                    break;
-                                }
+                    for (n, data) in rx.into_iter().enumerate() {
+                        let ack = flow && (n + 1) % ACK_BATCH == 0;
+                        if (&*sw).write_all(&data).is_err()
+                            || (ack && write_frame(&rw, conn_id, KIND_ACK, &[]).is_err())
+                        {
+                            if finish_conn(&cw, conn_id, &sw, true) {
+                                let _ = write_frame(&rw, conn_id, KIND_CLOSE, &[]);
                             }
-                            OutMsg::Eof => {
-                                let _ = write_stream.shutdown(Shutdown::Write);
-                                break;
-                            }
+                            return;
                         }
                     }
+                    let _ = sw.shutdown(Shutdown::Write);
+                    finish_conn(&cw, conn_id, &sw, false);
                 });
 
-                // TCP reader thread
-                let conns_r = Arc::clone(&conns);
-                let writer_r = Arc::clone(&writer);
+                // socket reader: pushes bytes back onto the bridge
+                let (cr, rr, sr) = (Arc::clone(&conns), Arc::clone(&writer), Arc::clone(&stream));
                 thread::spawn(move || {
                     let mut buf = [0u8; 32768];
+                    let mut credit = 2 * ACK_BATCH;
                     loop {
-                        match read_stream.read(&mut buf) {
+                        let n = match (&*sr).read(&mut buf) {
                             Ok(0) => {
-                                let _ = write_frame(&writer_r, conn_id, KIND_EOF, &[]);
+                                if finish_conn(&cr, conn_id, &sr, false) {
+                                    let _ = write_frame(&rr, conn_id, KIND_EOF, &[]);
+                                }
                                 break;
                             }
-                            Ok(n) => {
-                                if write_frame(&writer_r, conn_id, KIND_DATA, &buf[..n]).is_err() {
+                            Ok(n) => n,
+                            Err(_) => {
+                                if finish_conn(&cr, conn_id, &sr, true) {
+                                    let _ = write_frame(&rr, conn_id, KIND_CLOSE, &[]);
+                                }
+                                break;
+                            }
+                        };
+                        if write_frame(&rr, conn_id, KIND_DATA, &buf[..n]).is_err() {
+                            if finish_conn(&cr, conn_id, &sr, true) {
+                                let _ = write_frame(&rr, conn_id, KIND_CLOSE, &[]);
+                            }
+                            break;
+                        }
+                        if let Some(rx) = &ack_rx {
+                            credit -= 1;
+                            if credit == 0 {
+                                if rx.recv().is_err() {
                                     break;
                                 }
-                            }
-                            Err(_) => {
-                                let _ = write_frame(&writer_r, conn_id, KIND_CLOSE, &[]);
-                                conns_r.lock().unwrap_or_else(|e| e.into_inner()).remove(&conn_id);
-                                break;
+                                credit = ACK_BATCH;
                             }
                         }
                     }
                 });
             }
+            KIND_ACK => {
+                if let Some(tx) = lock(&conns).get(&conn_id).and_then(|h| h.ack_tx.as_ref()) {
+                    let _ = tx.try_send(());
+                }
+            }
             KIND_DATA => {
-                let tx = conns
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&conn_id)
-                    .map(|h| h.tx.clone());
-                if let Some(tx) = tx {
-                    if tx.send(OutMsg::Data(payload)).is_err() {
-                        conns.lock().unwrap_or_else(|e| e.into_inner()).remove(&conn_id);
+                if queue_data(&conns, conn_id, payload) {
+                    if closer.try_send(conn_id).is_err() {
+                        result = Err(io::Error::other("WSL control channel unavailable"));
+                        break;
                     }
                 }
             }
             KIND_EOF => {
-                let tx = conns
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&conn_id)
-                    .map(|h| h.tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.send(OutMsg::Eof);
+                // dropping the sender lets the writer drain what is queued first
+                if let Some(h) = lock(&conns).get_mut(&conn_id) {
+                    h.tx = None;
                 }
             }
             KIND_CLOSE => {
-                if let Some(handle) = conns.lock().unwrap_or_else(|e| e.into_inner()).remove(&conn_id) {
-                    let _ = handle.stream.shutdown(Shutdown::Both);
+                let stream = lock(&conns).remove(&conn_id).map(|h| h.stream);
+                if let Some(stream) = stream {
+                    let _ = stream.shutdown(Shutdown::Both);
                 }
             }
             _ => {}
         }
     }
 
-    let mut map = conns.lock().unwrap_or_else(|e| e.into_inner());
-    for (_, handle) in map.drain() {
-        let _ = handle.stream.shutdown(Shutdown::Both);
+    let streams: Vec<Arc<TcpStream>> = lock(&conns).drain().map(|(_, h)| h.stream).collect();
+    for stream in streams {
+        let _ = stream.shutdown(Shutdown::Both);
     }
-    Ok(())
+    result
+}
+
+#[cfg(any(windows, test))]
+fn run_script_command(
+    cmd: &mut std::process::Command,
+    stdin_data: Option<&[u8]>,
+    limit: Duration,
+) -> Result<(), String> {
+    use std::process::Stdio;
+    const DIAG: u64 = 16 * 1024;
+    let start = std::time::Instant::now();
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.stdin(if stdin_data.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+    let (diag_tx, diag_rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(mut err) = child.stderr.take() {
+        thread::spawn(move || {
+            let mut diag = Vec::new();
+            let _ = err.by_ref().take(DIAG).read_to_end(&mut diag);
+            let _ = diag_tx.send(diag);
+            let _ = io::copy(&mut err, &mut io::sink());
+        });
+    }
+    let stdin_rx = if let (Some(data), Some(mut stdin)) =
+        (stdin_data.map(<[u8]>::to_vec), child.stdin.take())
+    {
+        let (stdin_tx, stdin_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = stdin_tx.send(stdin.write_all(&data).and_then(|_| stdin.flush()));
+        });
+        Some(stdin_rx)
+    } else {
+        None
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("try_wait: {e}"));
+            }
+        }
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("превышено время ожидания".into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let remaining = limit.saturating_sub(start.elapsed());
+    if status.success() {
+        if let Some(rx) = stdin_rx {
+            rx.recv_timeout(remaining)
+                .map_err(|_| "не удалось дождаться записи в stdin".to_string())?
+                .map_err(|e| format!("stdin: {e}"))?;
+        }
+        return Ok(());
+    }
+    let diag = diag_rx.recv_timeout(remaining).unwrap_or_default();
+    let msg = String::from_utf8_lossy(&diag).trim().to_string();
+    if !msg.is_empty() {
+        return Err(msg);
+    }
+    Err(format!("команда завершилась со статусом {status}"))
 }
 
 #[cfg(windows)]
@@ -459,7 +620,12 @@ mod win {
         !discover_installs_fast().is_empty() || !scan_all_distros().is_empty()
     }
 
-    fn run_wsl_script(distro: &str, user: Option<&str>, script: &str, stdin_data: Option<&[u8]>) -> Result<(), String> {
+    fn run_wsl_script(
+        distro: &str,
+        user: Option<&str>,
+        script: &str,
+        stdin_data: Option<&[u8]>,
+    ) -> Result<(), String> {
         let exe = wsl_exe().ok_or("wsl.exe не найден")?;
         let mut cmd = Command::new(exe);
         cmd.arg("-d").arg(distro);
@@ -467,50 +633,9 @@ mod win {
             cmd.arg("-u").arg(u);
         }
         cmd.args(["--", "/bin/sh", "-c", script]);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        if stdin_data.is_some() {
-            cmd.stdin(Stdio::piped());
-        } else {
-            cmd.stdin(Stdio::null());
-        }
         crate::utils::no_window(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| format!("WSL {distro}: {e}"))?;
-        if let Some(data) = stdin_data {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(data)
-                    .map_err(|e| format!("WSL {distro}: {e}"))?;
-            }
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    if status.success() {
-                        return Ok(());
-                    }
-                    let mut err = String::new();
-                    if let Some(mut stderr) = child.stderr.take() {
-                        let _ = stderr.read_to_string(&mut err);
-                    }
-                    let msg = err.trim();
-                    return Err(if msg.is_empty() {
-                        format!("WSL {distro}: команда завершилась со статусом {status}")
-                    } else {
-                        format!("WSL {distro}: {msg}")
-                    });
-                }
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!("WSL {distro}: превышено время ожидания"));
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => return Err(format!("WSL {distro}: {e}")),
-            }
-        }
+        run_script_command(&mut cmd, stdin_data, Duration::from_secs(20))
+            .map_err(|e| format!("WSL {distro}: {e}"))
     }
 
     pub fn ensure_executable(path: &Path) -> Result<(), String> {
@@ -697,7 +822,12 @@ mod win {
             let _ = stdout.flush();
             return 1;
         }
-        if writeln!(stdout, "READY").is_err() || stdout.flush().is_err() {
+        let ready = if std::env::args_os().nth(2).is_some_and(|s| s == "--flow-control") {
+            "READY FLOW"
+        } else {
+            "READY"
+        };
+        if writeln!(stdout, "{ready}").is_err() || stdout.flush().is_err() {
             return 1;
         }
         thread::spawn(|| loop {
@@ -778,14 +908,148 @@ mod tests {
     }
 
     #[test]
+    fn blocked_close_does_not_stop_the_next_open() {
+        let (release, wait) = mpsc::channel();
+        let (opened, count) = mpsc::channel();
+        struct Gate(mpsc::Receiver<()>);
+        impl Write for Gate {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        for id in [1, 2] {
+            write_frame(&frames, id, KIND_OPEN, &[]).unwrap();
+        }
+        let input = lock(&frames).clone();
+        let handle = thread::spawn(move || {
+            run_bridge_with(&input[..], Gate(wait), |_| {
+                opened.send(()).unwrap();
+                Err(io::Error::other("refused"))
+            })
+            .unwrap()
+        });
+        count.recv_timeout(Duration::from_secs(2)).unwrap();
+        count.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(release);
+        handle.join().unwrap();
+    }
+
+    fn tcp_pair() -> (Arc<TcpStream>, Arc<TcpStream>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        let c = TcpStream::connect(a).unwrap();
+        let (s, _) = l.accept().unwrap();
+        (Arc::new(s), Arc::new(c))
+    }
+
+    #[test]
+    fn finish_conn_two_phase_release_and_stale_worker_guard() {
+        let conns: Connections = Arc::new(Mutex::new(HashMap::new()));
+        let (_peer, stream) = tcp_pair();
+        let (tx, rx) = mpsc::sync_channel(1);
+        lock(&conns).insert(
+            1,
+            ConnHandle {
+                stream: Arc::clone(&stream),
+                tx: Some(tx),
+                ack_tx: None,
+                half_done: false,
+            },
+        );
+
+        assert!(finish_conn(&conns, 1, &stream, false));
+        assert!(lock(&conns).contains_key(&1));
+
+        assert!(!queue_data(&conns, 1, b"half-open".to_vec()));
+        assert_eq!(rx.try_recv().unwrap(), b"half-open");
+
+        assert!(finish_conn(&conns, 1, &stream, false));
+        assert!(!lock(&conns).contains_key(&1));
+
+        let (_peer2, stream2) = tcp_pair();
+        lock(&conns).insert(
+            1,
+            ConnHandle {
+                stream: Arc::clone(&stream2),
+                tx: None,
+                ack_tx: None,
+                half_done: false,
+            },
+        );
+        assert!(!finish_conn(&conns, 1, &stream, true));
+        assert!(lock(&conns).contains_key(&1));
+    }
+
+    #[test]
+    fn full_queue_closes_only_the_slow_connection() {
+        let conns: Connections = Arc::new(Mutex::new(HashMap::new()));
+        let (_peer1, s1) = tcp_pair();
+        let (tx1, _rx1) = mpsc::sync_channel(1);
+        let (_peer2, s2) = tcp_pair();
+        let (tx2, rx2) = mpsc::sync_channel(1);
+        lock(&conns).insert(
+            1,
+            ConnHandle {
+                stream: Arc::clone(&s1),
+                tx: Some(tx1),
+                ack_tx: None,
+                half_done: false,
+            },
+        );
+        lock(&conns).insert(
+            2,
+            ConnHandle {
+                stream: Arc::clone(&s2),
+                tx: Some(tx2),
+                ack_tx: None,
+                half_done: false,
+            },
+        );
+
+        assert!(!queue_data(&conns, 1, b"fill".to_vec()));
+        assert!(queue_data(&conns, 1, b"overflow".to_vec()));
+        assert!(!lock(&conns).contains_key(&1));
+
+        assert!(!queue_data(&conns, 2, b"other".to_vec()));
+        assert!(lock(&conns).contains_key(&2));
+
+        lock(&conns).get_mut(&2).unwrap().tx = None;
+        assert_eq!(rx2.try_recv().unwrap(), b"other");
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_script_command_no_deadlock_with_large_io() {
+        let script = "dd if=/dev/zero bs=1024 count=256 2>/dev/null; echo diag-stderr >&2; dd if=/dev/zero bs=1024 count=256 1>&2 2>/dev/null; cat >/dev/null; exit 7";
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        let stdin_data = vec![7u8; 256 * 1024];
+        let limit = std::time::Duration::from_secs(10);
+        let start = std::time::Instant::now();
+        let err = run_script_command(&mut cmd, Some(&stdin_data), limit).expect_err("ожидалась ошибка");
+        assert!(start.elapsed() < limit, "{err}");
+        assert!(err.contains("diag-stderr"), "{err}");
+        assert!(err.len() <= 16 * 1024);
+    }
+
+    #[test]
     fn mux_bridge_forwards_tcp_echo_roundtrip() {
         let srv = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = srv.local_addr().unwrap();
         thread::spawn(move || {
             let (mut sock, _) = srv.accept().unwrap();
-            let mut buf = [0u8; 64];
-            let n = sock.read(&mut buf).unwrap();
-            sock.write_all(&buf[..n]).unwrap();
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).unwrap();
+            sock.write_all(&buf).unwrap();
         });
 
         let mut input = Vec::new();
