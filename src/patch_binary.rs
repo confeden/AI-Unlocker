@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -12,9 +13,58 @@ struct PatchLock(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
 impl PatchLock {
+    // An elevated writer and its unelevated GUI share one lock across sessions.
+    fn open_mutex(name: &[u16]) -> Result<windows_sys::Win32::Foundation::HANDLE, String> {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::{
+            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SECURITY_ATTRIBUTES,
+        };
+        use windows_sys::Win32::System::Threading::{
+            CreateMutexExW, MUTEX_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
+        };
+
+        let sid = crate::paid_firewall::current_sid()?;
+        let access = SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE;
+        let sddl: Vec<u16> =
+            format!("D:P(A;;0x{access:x};;;{sid})(A;;0x{access:x};;;BA)(A;;0x{access:x};;;SY)")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+
+        let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if converted == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let handle = unsafe { CreateMutexExW(&attrs, name.as_ptr(), 0, access) };
+        let result = if handle.is_null() {
+            Err(std::io::Error::last_os_error().to_string())
+        } else {
+            Ok(handle)
+        };
+        unsafe {
+            LocalFree(sd);
+        }
+        result
+    }
+
     fn acquire(path: &Path) -> Result<Self, String> {
         use sha2::{Digest, Sha256};
-        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
         let absolute = fs::canonicalize(path).map_err(|e| e.to_string())?;
         let id = hex::encode(Sha256::digest(
             absolute.to_string_lossy().to_lowercase().as_bytes(),
@@ -23,10 +73,7 @@ impl PatchLock {
             .encode_utf16()
             .chain(Some(0))
             .collect();
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-        if handle.is_null() {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
+        let handle = Self::open_mutex(&name)?;
         let waited = unsafe { WaitForSingleObject(handle, 15_000) };
         if waited == 0 || waited == 0x80 {
             return Ok(Self(handle));
@@ -184,21 +231,98 @@ pub fn kill_holder(bin_path: &Path) {
     crate::macos::kill_processes(Some(bin_path), &[]);
 }
 
+#[cfg(target_os = "linux")]
+fn is_linux_holder(targets: &std::collections::HashSet<PathBuf>, exe: &Path) -> bool {
+    if !targets.contains(exe) {
+        return false;
+    }
+
+    let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if name.ends_with(TEMP_SUFFIX) {
+        return false;
+    }
+
+    if name == "agy" || name == ".agy-agunlocker-original" || name == "language_server" {
+        return true;
+    }
+
+    if let Some(suffix) = name.strip_prefix("language_server_") {
+        if !suffix.is_empty() && !suffix.starts_with('.') {
+            return true;
+        }
+    }
+
+    // A symlink or wrapper can point to a CLI with a versioned filename.
+    exe.is_file()
+        && matches!(
+            inspect_file_stream(exe, INSPECT_CHUNK_SIZE),
+            FileState::Patched | FileState::Unpatched
+        )
+}
+
+#[cfg(target_os = "linux")]
+fn stop_linux_holders(paths: impl IntoIterator<Item = PathBuf>) {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+
+    let targets: std::collections::HashSet<_> = paths
+        .into_iter()
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+
+    let self_pid = std::process::id();
+    let Ok(proc_dir) = fs::read_dir("/proc") else {
+        return;
+    };
+
+    for entry in proc_dir.flatten() {
+        let Some(pid) = entry.file_name().to_string_lossy().parse::<u32>().ok() else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+
+        let Ok(dir) = fs::File::open(entry.path()) else {
+            continue;
+        };
+        let Ok(md) = dir.metadata() else {
+            continue;
+        };
+        if md.uid() != unsafe { libc::geteuid() } {
+            continue;
+        }
+
+        let Ok(exe) = fs::read_link(entry.path().join("exe")) else {
+            continue;
+        };
+        if !is_linux_holder(&targets, &exe) {
+            continue;
+        }
+
+        // Signal the task we opened. A recycled PID must never select a new process.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                dir.as_raw_fd(),
+                libc::SIGTERM,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            );
+        }
+    }
+}
+
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn kill_holder(bin_path: &Path) {
-    let name = bin_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-    if !name.is_empty() {
-        Command::new("pkill")
-            .args(["-f", &name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ok();
-    }
+    #[cfg(target_os = "linux")]
+    stop_linux_holders([bin_path.to_owned()]);
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = bin_path;
 }
 
 /// The Antigravity app that owns a language server: the first directory above
@@ -2865,7 +2989,7 @@ pub fn binary_targets(inst: &Path) -> Vec<PathBuf> {
     targets
 }
 
-/// Closes Antigravity before a patch run.
+/// Stops the CLI and language servers before a patch run.
 ///
 /// Silent: the only caller left is the window's worker thread, which has no
 /// console to print to and reports the step in the log pane itself. The one
@@ -2876,19 +3000,18 @@ pub fn kill_affected_processes() {
     thread::sleep(Duration::from_millis(1000));
 }
 
-/// Stops the language server / CLI so their files can be replaced. Never the
-/// editor shell itself - that would lose the user's unsaved work (D9).
+// Stop only the CLI and language servers. Closing the editor loses unsaved work.
+#[cfg(target_os = "windows")]
+const WINDOWS_PATCH_PROCESSES: [&str; 4] = [
+    "Antigravity CLI.exe",
+    "agy.exe",
+    "language_server.exe",
+    "language_server_windows_x64.exe",
+];
+
 #[cfg(target_os = "windows")]
 fn kill_platform_processes() {
-    let processes = [
-        "Antigravity.exe",
-        "Antigravity CLI.exe",
-        "Antigravity IDE.exe",
-        "agy.exe",
-        "language_server.exe",
-        "language_server_windows_x64.exe",
-    ];
-    for p in processes.iter() {
+    for p in WINDOWS_PATCH_PROCESSES.iter() {
         let mut cmd = Command::new("taskkill");
         cmd.args(["/F", "/IM", p])
             .stdout(Stdio::null())
@@ -2909,16 +3032,15 @@ fn kill_platform_processes() {
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn kill_platform_processes() {
-    // -f matches against the whole command line, so a full install path still
-    // matches; the patterns are the binary basenames the patcher targets.
-    let patterns = ["language_server", "/agy"];
-    for pat in patterns.iter() {
-        Command::new("pkill")
-            .args(["-f", pat])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ok();
+    #[cfg(target_os = "linux")]
+    {
+        let manual = crate::settings::manual_paths();
+        let roots = crate::find_all_installs().into_iter().chain(
+            manual
+                .iter()
+                .filter_map(|path| crate::resolve_install_root(path)),
+        );
+        stop_linux_holders(roots.flat_map(|root| binary_targets(&root)));
     }
 }
 
@@ -3306,6 +3428,112 @@ pub fn inspect_install(install: &std::path::Path) -> InstallState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_patch_processes_cover_cli_and_servers_only() {
+        for name in [
+            "Antigravity CLI.exe",
+            "agy.exe",
+            "language_server.exe",
+            "language_server_windows_x64.exe",
+        ] {
+            assert!(WINDOWS_PATCH_PROCESSES.contains(&name), "missing {name}");
+        }
+        for name in ["Antigravity.exe", "Antigravity IDE.exe"] {
+            assert!(
+                !WINDOWS_PATCH_PROCESSES.contains(&name),
+                "editor shell must not be killed: {name}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn patch_lock_can_reopen_without_full_access() {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
+        use windows_sys::Win32::System::Threading::{OpenMutexW, MUTEX_ALL_ACCESS};
+
+        let name: Vec<u16> = format!("Local\\AGUnlocker.Test.{}\0", std::process::id())
+            .encode_utf16()
+            .collect();
+
+        let h1 = PatchLock::open_mutex(&name).expect("first open_mutex");
+        let _g1 = unsafe { OwnedHandle::from_raw_handle(h1) };
+        let h2 = PatchLock::open_mutex(&name).expect("second open_mutex");
+        let _g2 = unsafe { OwnedHandle::from_raw_handle(h2) };
+
+        let opened = unsafe { OpenMutexW(MUTEX_ALL_ACCESS, 0, name.as_ptr()) };
+        if !opened.is_null() {
+            drop(unsafe { OwnedHandle::from_raw_handle(opened) });
+            panic!("unexpectedly obtained full access to the patch mutex");
+        }
+        assert_eq!(
+            unsafe { GetLastError() },
+            ERROR_ACCESS_DENIED,
+            "MUTEX_ALL_ACCESS must be refused by the minimal DACL"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_holder_matches_only_installed_executables() {
+        let cli = PathBuf::from("/opt/ag/agy");
+        let ls = PathBuf::from("/opt/ag/resources/bin/language_server_linux_x64");
+        let helper = PathBuf::from("/opt/ag/agy-helper");
+        let targets = [cli.clone(), ls.clone(), helper.clone()]
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+
+        assert!(is_linux_holder(&targets, &cli));
+        assert!(is_linux_holder(&targets, &ls));
+        assert!(!is_linux_holder(&targets, &helper));
+        assert!(!is_linux_holder(&targets, Path::new("/opt/other/agy")));
+        assert!(!is_linux_holder(
+            &targets,
+            Path::new("/opt/other/resources/bin/language_server_linux_x64")
+        ));
+        let empty = std::collections::HashSet::new();
+        assert!(!is_linux_holder(&empty, &cli));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_holder_matches_new_platform_suffix_and_resolved_cli() {
+        let root = std::env::temp_dir().join(format!(
+            "ag-holder-{}-{}",
+            std::process::id(),
+            crate::paid::next_conn_id()
+        ));
+        fs::create_dir(&root).unwrap();
+
+        let cli = root.join("cli-1.0");
+        fs::write(&cli, b"..ineligible..").unwrap();
+        let link = root.join("agy");
+        std::os::unix::fs::symlink(&cli, &link).unwrap();
+        let resolved = link.canonicalize().unwrap();
+        let unrelated = root.join("other");
+        fs::write(&unrelated, b"unrelated").unwrap();
+
+        let server = PathBuf::from("/opt/ag/language_server_linux_riscv64");
+        let temp = PathBuf::from("/opt/ag/language_server_linux_riscv64.123.agtmp");
+        let targets: std::collections::HashSet<PathBuf> = [
+            server.clone(),
+            temp.clone(),
+            resolved.clone(),
+            unrelated.clone(),
+        ]
+        .into_iter()
+        .collect();
+
+        assert!(is_linux_holder(&targets, &resolved));
+        assert!(is_linux_holder(&targets, &server));
+        assert!(!is_linux_holder(&targets, &temp));
+
+        assert!(!is_linux_holder(&targets, &unrelated));
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn proxy_rename_is_independent_of_the_eligibility_marker() {
