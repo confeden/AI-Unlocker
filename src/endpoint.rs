@@ -1343,24 +1343,6 @@ pub fn remove_paid_proxy_env() -> Result<bool, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn free_listener_cleanup_leaves_the_paid_proxy_alone() {
-        let url = "http://127.0.0.1:53129";
-        assert_eq!(
-            proxy_cleanup(Some("http://127.0.0.1:53130"), url),
-            ProxyCleanup::Keep
-        );
-        assert_eq!(
-            proxy_cleanup(Some("http://127.0.0.1:53129/"), url),
-            ProxyCleanup::Current
-        );
-        assert_eq!(
-            proxy_cleanup(Some("socks5://127.0.0.1:53129x"), url),
-            ProxyCleanup::Keep
-        );
-        assert_eq!(proxy_cleanup(None, url), ProxyCleanup::Legacy);
-    }
-
     /// The shell block is added once, is idempotent, keeps the user's own lines
     /// and comes out again exactly as it went in.
     #[test]
@@ -1398,6 +1380,24 @@ mod tests {
             "a commented-out setting is not a setting"
         );
         assert_eq!(proxy_setting_in("{}"), None);
+    }
+
+    #[test]
+    fn free_listener_cleanup_leaves_the_paid_proxy_alone() {
+        let url = "http://127.0.0.1:53129";
+        assert_eq!(
+            proxy_cleanup(Some("http://127.0.0.1:53130"), url),
+            ProxyCleanup::Keep
+        );
+        assert_eq!(
+            proxy_cleanup(Some("http://127.0.0.1:53129/"), url),
+            ProxyCleanup::Current
+        );
+        assert_eq!(
+            proxy_cleanup(Some("socks5://127.0.0.1:53129x"), url),
+            ProxyCleanup::Keep
+        );
+        assert_eq!(proxy_cleanup(None, url), ProxyCleanup::Legacy);
     }
 
     /// Our own listener in the settings file is not a foreign proxy.
