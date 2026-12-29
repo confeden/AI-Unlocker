@@ -5774,7 +5774,7 @@ mod panel_tests {
         );
         let vscode_label_rect = texts
             .iter()
-            .find(|(t, _)| t.trim() == "VS Code")
+            .find(|(t, _)| t.trim_start_matches(widgets::SETTINGS).trim() == "VS Code")
             .map(|(_, r)| *r)
             .expect("missing VS Code telemetry row");
 
