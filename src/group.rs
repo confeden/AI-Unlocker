@@ -888,6 +888,35 @@ thread_local! {
     static STAGES: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
 }
 
+fn connect_with_fallback<T>(
+    addrs: &[SocketAddr],
+    pin: u32,
+    budget: Duration,
+    elapsed: impl Fn() -> Duration,
+    mut connect: impl FnMut(SocketAddr, Duration, u32) -> io::Result<T>,
+) -> Option<T> {
+    // Reserve half the time for the system route. Scale the minimum too so
+    // the same addresses still get a turn when earlier ones time out.
+    let passes = if pin == 0 { 1 } else { 2 };
+    let min_slice = Duration::from_millis(800) / passes;
+    for pass in 0..passes {
+        let limit = if pass == 0 { budget / passes } else { budget };
+        let if_index = if pass == 0 { pin } else { 0 };
+        for (i, addr) in addrs.iter().enumerate() {
+            let remaining = limit.saturating_sub(elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            let left = (addrs.len() - i) as u32;
+            let slice = (remaining / left).max(min_slice).min(remaining);
+            if let Ok(s) = connect(*addr, slice, if_index) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 /// TCP + TLS (ALPN agu/2) to one pool server, within `budget`.
 fn open_tls(
     server: &str,
@@ -898,28 +927,9 @@ fn open_tls(
     let (host, addrs) = server_addrs(server, force_refresh)?;
     let dns_ms = t_dns.elapsed().as_millis() as u64;
     let t_tcp = Instant::now();
-    let deadline = Instant::now() + budget;
+    let deadline = t_tcp + budget;
     let pin = crate::net::pin_interface();
-
-    let connect_pass = |if_index: u32| -> Option<TcpStream> {
-        let len = addrs.len();
-        for (i, addr) in addrs.iter().enumerate() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let left = (len - i) as u32;
-            let slice = (remaining / left)
-                .max(Duration::from_millis(800))
-                .min(remaining);
-            if let Ok(s) = crate::net::connect(*addr, slice, if_index) {
-                return Some(s);
-            }
-        }
-        None
-    };
-
-    let sock = connect_pass(pin).or_else(|| (pin != 0).then(|| connect_pass(0)).flatten());
+    let sock = connect_with_fallback(&addrs, pin, budget, || t_tcp.elapsed(), crate::net::connect);
     let Some(sock) = sock else {
         if let Some(s) = group_state()
             .lock()
@@ -2131,6 +2141,69 @@ mod tests {
             assert_eq!(s.current, Some(0));
             assert!(s.active_key().is_some() && s.refusals == 0);
         }
+    }
+
+    #[test]
+    fn pinned_timeouts_leave_time_for_the_system_route() {
+        let addrs = [1, 2, 3].map(|n| SocketAddr::from(([192, 0, 2, n], 443)));
+        let budget = Duration::from_secs(3);
+        let elapsed = Cell::new(Duration::ZERO);
+        let mut calls = Vec::new();
+        let result = connect_with_fallback(
+            &addrs,
+            7,
+            budget,
+            || elapsed.get(),
+            |addr, timeout, pin| {
+                calls.push((pin, addr));
+                elapsed.set(elapsed.get() + timeout);
+                if pin == 0 && addr == addrs[2] {
+                    Ok(())
+                } else {
+                    Err(ErrorKind::TimedOut.into())
+                }
+            },
+        );
+        assert_eq!(result, Some(()));
+        assert_eq!(elapsed.get(), budget);
+        assert_eq!(calls[..3], addrs.map(|addr| (7, addr)));
+        assert_eq!(calls[3..], addrs.map(|addr| (0, addr)));
+    }
+
+    #[test]
+    fn a_fast_failure_leaves_the_unused_time_for_the_system_route() {
+        let addr = SocketAddr::from(([192, 0, 2, 1], 443));
+        let budget = Duration::from_secs(3);
+        let elapsed = Cell::new(Duration::ZERO);
+        let result = connect_with_fallback(
+            &[addr],
+            7,
+            budget,
+            || elapsed.get(),
+            |_, timeout, pin| {
+                if pin == 0 {
+                    return Ok(timeout);
+                }
+                assert_eq!(timeout, budget / 2);
+                elapsed.set(Duration::from_millis(100));
+                Err(ErrorKind::ConnectionRefused.into())
+            },
+        );
+        assert_eq!(result, Some(Duration::from_millis(2900)));
+    }
+
+    #[test]
+    fn unpinned_connections_get_one_pass_with_the_full_budget() {
+        let addr = SocketAddr::from(([192, 0, 2, 1], 443));
+        let budget = Duration::from_secs(3);
+        let mut calls = Vec::new();
+        let connect = |_, timeout, pin| {
+            calls.push((pin, timeout));
+            Err::<(), _>(ErrorKind::TimedOut.into())
+        };
+        let result = connect_with_fallback(&[addr], 0, budget, || Duration::ZERO, connect);
+        assert!(result.is_none());
+        assert_eq!(calls, [(0, budget)]);
     }
 
     #[test]
