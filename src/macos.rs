@@ -163,11 +163,22 @@ pub fn backup_path(target: &Path) -> PathBuf {
         .join(format!("{name}.ag_backup"))
 }
 
-/// Safely terminates processes matching `exact_path` (if `Some`) or any of
-/// `name_patterns` (by executable path) using XNU `proc_listallpids` +
-/// `proc_pidpath`, never killing the current process or any of its ancestors
-/// (e.g. an IDE/terminal that launched the unlocker).
-pub fn kill_processes(exact_path: Option<&Path>, name_patterns: &[&str]) {
+fn listed_pids(pids: &[i32], returned: i32) -> &[i32] {
+    if returned <= 0 {
+        return &[];
+    }
+    // proc_listallpids takes a buffer size in bytes but returns a PID count.
+    &pids[..(returned as usize).min(pids.len())]
+}
+
+fn matches_target(exe: &Path, targets: &[PathBuf]) -> bool {
+    let exe_canon = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    targets.contains(&exe_canon)
+}
+
+/// Stop a specific executable or the CLI and language servers before patching.
+/// Never signal this process or its ancestors.
+pub fn kill_processes(paths: &[PathBuf]) {
     const PROC_PIDTBSDINFO: libc::c_int = 3;
     const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 
@@ -232,6 +243,15 @@ pub fn kill_processes(exact_path: Option<&Path>, name_patterns: &[&str]) {
         Some(info.pbi_ppid as libc::c_int)
     }
 
+    let target_canon: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+
+    if target_canon.is_empty() {
+        return;
+    }
+
     let mut protected = std::collections::HashSet::new();
     let mut cur = unsafe { libc::getpid() };
     for _ in 0..64 {
@@ -249,33 +269,22 @@ pub fn kill_processes(exact_path: Option<&Path>, name_patterns: &[&str]) {
         return;
     }
     let mut pids = vec![0i32; (needed as usize) + 64];
-    let bytes = unsafe {
+    let returned = unsafe {
         proc_listallpids(
             pids.as_mut_ptr().cast(),
             (pids.len() * std::mem::size_of::<i32>()) as libc::c_int,
         )
     };
-    if bytes <= 0 {
-        return;
-    }
-    let count = (bytes as usize) / std::mem::size_of::<i32>();
-    let target_canon = exact_path.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
 
     let mut matched = Vec::new();
-    for &pid in &pids[..count.min(pids.len())] {
+    for &pid in listed_pids(&pids, returned) {
         if pid <= 1 || protected.contains(&pid) {
             continue;
         }
         let Some(exe) = pid_path(pid) else {
             continue;
         };
-        let is_match = if let Some(ref target) = target_canon {
-            fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone()) == *target
-        } else {
-            let s = exe.to_string_lossy();
-            name_patterns.iter().any(|pat| s.contains(pat))
-        };
-        if is_match {
+        if matches_target(&exe, &target_canon) {
             matched.push((pid, exe));
         }
     }
@@ -522,6 +531,23 @@ pub fn unpersist_env(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listed_pids_uses_the_returned_count_without_the_spare_capacity() {
+        let pids = [10i32, 20, 30, 40, 99];
+        assert_eq!(listed_pids(&pids, 4), &[10, 20, 30, 40]);
+        assert!(listed_pids(&pids, -1).is_empty());
+        assert!(listed_pids(&pids, 0).is_empty());
+        assert_eq!(listed_pids(&pids, 10), &pids);
+    }
+
+    #[test]
+    fn matches_target_scopes_to_single_installation() {
+        let targets = vec![PathBuf::from("/opt/a/language_server")];
+
+        assert!(matches_target(Path::new("/opt/a/language_server"), &targets));
+        assert!(!matches_target(Path::new("/opt/b/language_server"), &targets));
+    }
 
     #[test]
     #[ignore = "loads a temporary LaunchAgent in a disposable macOS login session"]

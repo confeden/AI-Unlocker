@@ -181,7 +181,7 @@ pub fn kill_holder(bin_path: &Path) {
 
 #[cfg(target_os = "macos")]
 pub fn kill_holder(bin_path: &Path) {
-    crate::macos::kill_processes(Some(bin_path), &[]);
+    crate::macos::kill_processes(&[bin_path.to_path_buf()]);
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -2897,16 +2897,45 @@ fn kill_platform_processes() {
     }
 }
 
-/// The Linux/macOS side. The language server is the process holding the file
+#[cfg(target_os = "macos")]
+fn is_client_binary(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == "agy"
+        || (name == "antigravity"
+            && path.ancestors().nth(2).is_some_and(|dir| dir.ends_with("Caskroom/antigravity-cli")))
+        || name == "language_server"
+        || name
+            .strip_prefix("language_server_")
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('.'))
+}
+
+#[cfg(target_os = "macos")]
+fn kill_platform_processes() {
+    let mut installs = crate::find_all_installs();
+    for manual in crate::settings::manual_paths() {
+        if let Some(root) = crate::resolve_install_root(&manual) {
+            if !installs.contains(&root) {
+                installs.push(root);
+            }
+        }
+    }
+
+    let paths: Vec<PathBuf> = installs
+        .iter()
+        .flat_map(|inst| binary_targets(inst))
+        .filter(|p| is_client_binary(p))
+        .collect();
+
+    crate::macos::kill_processes(&paths);
+}
+
+/// The Linux side. The language server is the process holding the file
 /// open; it is matched by the binary's basename via `pkill -f` so whatever the
 /// platform suffix is (`language_server_linux_x64`), it is caught. The `agy` CLI
 /// and the two language-server basenames are killed; the editor shell is left
 /// running, same rule as Windows.
-#[cfg(target_os = "macos")]
-fn kill_platform_processes() {
-    crate::macos::kill_processes(None, &["language_server", "/agy"]);
-}
-
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn kill_platform_processes() {
     // -f matches against the whole command line, so a full install path still
@@ -3565,6 +3594,22 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn is_client_binary_accepts_platform_language_server() {
+        assert!(is_client_binary(Path::new("/opt/a/language_server_macos_arm")));
+        assert!(is_client_binary(Path::new("/opt/a/agy")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn is_client_binary_rejects_non_clients() {
+        assert!(!is_client_binary(Path::new("/bin/bash")));
+        assert!(!is_client_binary(Path::new("/other/antigravity")));
+        assert!(!is_client_binary(Path::new("/usr/bin/other")));
+        assert!(!is_client_binary(Path::new("/opt/agy-tools/helper")));
+    }
+
     /// End-to-end check against the installed Language Server: patch a copy,
     /// confirm the signature is found, the file size is untouched and the
     /// revert is byte-exact. Heavy (copies ~140 MB), so run it explicitly:
@@ -3938,6 +3983,8 @@ mod tests {
 
         let real_canon = fs::canonicalize(&real_bin).unwrap();
         assert_eq!(binary_targets(&bin_dir), vec![real_canon.clone()]);
+        #[cfg(target_os = "macos")]
+        assert!(is_client_binary(&real_canon));
         assert!(!inspect_install(&bin_dir).fully_patched());
         assert_eq!(repatch_if_needed(&real_canon), RepatchOutcome::Repatched(1));
         assert_eq!(fs::read_to_string(&wrapper).unwrap(), script);
