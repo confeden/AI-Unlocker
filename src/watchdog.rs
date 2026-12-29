@@ -432,7 +432,14 @@ struct ListenerGuard {
 
 impl ListenerGuard {
     fn check(&mut self) {
-        if crate::proxy::listener_answers() {
+        self.check_with(
+            crate::paid::antigravity_env_paid(),
+            crate::proxy::listener_answers,
+        );
+    }
+
+    fn check_with(&mut self, paid: bool, listener_answers: impl FnOnce() -> bool) {
+        if paid || listener_answers() {
             self.misses = 0;
             return;
         }
@@ -762,6 +769,16 @@ pub(crate) fn log(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_with_paid_skips_probe_and_resets_misses() {
+        let mut guard = ListenerGuard {
+            misses: 2,
+            env_checked_at: None,
+        };
+        guard.check_with(true, || panic!("FREE probe ran while paid"));
+        assert_eq!(guard.misses, 0);
+    }
 
     /// The settle rule: a change is acted on only after the same (len, mtime)
     /// is seen twice, so a file still being written is never touched.

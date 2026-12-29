@@ -510,6 +510,11 @@ pub(crate) fn environment_d_path() -> Result<PathBuf, String> {
 /// a proxy of their own, and taking that away would be worse than any bug here.
 #[cfg(target_os = "windows")]
 pub fn remove_proxy(url: &str, ca_path: &str) -> Result<(), String> {
+    remove_windows_proxy(url, ca_path, current_env(PROXY_ENV_VAR).is_some())
+}
+
+#[cfg(windows)]
+fn remove_windows_proxy(url: &str, ca_path: &str, current_exists: bool) -> Result<(), String> {
     // Every variable is judged and removed on its own, and nothing stops at the
     // first failure. A half-removed proxy is worse than either state: the value
     // left behind names a loopback port whose listener the revert has just
@@ -517,11 +522,7 @@ pub fn remove_proxy(url: &str, ca_path: &str) -> Result<(), String> {
     // reported from a real machine as "не работает выход в интернет".
     let mut trouble: Vec<String> = Vec::new();
 
-    // Unconditional, unlike everything else here: `PROXY_ENV_VAR` is a name only
-    // this tool ever writes, so any value under it is ours whatever port it
-    // names. That matters for the day the listener moves off 53129 (P26) - a
-    // value-scoped removal would leave the old one behind forever.
-    if current_env(PROXY_ENV_VAR).is_some() {
+    if current_exists {
         if let Err(e) = set_env(PROXY_ENV_VAR, None) {
             trouble.push(e);
         }
@@ -858,18 +859,37 @@ pub fn ensure_paid_proxy_env(ours: &str) -> Result<Outcome, String> {
     set_our_proxy_env(ours)
 }
 
-/// Takes our proxy variable off. `Ok(true)` when there was one and it was
-/// removed, `Ok(false)` when there was nothing of ours.
-///
-/// The watchdog's primitive: it must never touch a value the user set. That is
-/// now true by the *name* - `PROXY_ENV_VAR` is written by nothing else - where it
-/// used to rest on matching the value under a shared name.
-pub fn remove_proxy_if_ours(url: &str, ca_path: &str) -> Result<bool, String> {
-    if current_env(PROXY_ENV_VAR).is_none() {
-        // Nothing of ours under our own name; a legacy pair may still be there.
-        return remove_legacy_proxy_env(url);
+#[derive(Debug, PartialEq, Eq)]
+enum ProxyCleanup {
+    Current,
+    Legacy,
+    Keep,
+}
+
+/// ListenerGuard probes FREE. A PAID session can use the same variable on a different port.
+fn proxy_cleanup(current: Option<&str>, url: &str) -> ProxyCleanup {
+    match current {
+        None => ProxyCleanup::Legacy,
+        Some(value) if is_our_proxy_value(value, url) => ProxyCleanup::Current,
+        Some(_) => ProxyCleanup::Keep,
     }
-    remove_proxy(url, ca_path).map(|()| true)
+}
+
+/// Remove the failed listener's setting, or a legacy pair if the variable is absent.
+/// Return false if the current address belongs to a different listener.
+pub fn remove_proxy_if_ours(url: &str, ca_path: &str) -> Result<bool, String> {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let current = persisted_env(PROXY_ENV_VAR);
+    #[cfg(any(windows, target_os = "macos"))]
+    let current = current_env(PROXY_ENV_VAR);
+    match proxy_cleanup(current.as_deref(), url) {
+        #[cfg(windows)]
+        ProxyCleanup::Current => remove_windows_proxy(url, ca_path, true).map(|()| true),
+        #[cfg(not(windows))]
+        ProxyCleanup::Current => remove_proxy(url, ca_path).map(|()| true),
+        ProxyCleanup::Legacy => remove_legacy_proxy_env(url),
+        ProxyCleanup::Keep => Ok(false),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1236,6 +1256,12 @@ fn current_env(name: &str) -> Option<String> {
             return Some(trimmed);
         }
     }
+    persisted_env(name)
+}
+
+// The watchdog can outlive a change in the user manager's environment.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn persisted_env(name: &str) -> Option<String> {
     if let Ok(out) = std::process::Command::new("systemctl")
         .args(["--user", "show-environment"])
         .output()
@@ -1316,6 +1342,24 @@ pub fn remove_paid_proxy_env() -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_listener_cleanup_leaves_the_paid_proxy_alone() {
+        let url = "http://127.0.0.1:53129";
+        assert_eq!(
+            proxy_cleanup(Some("http://127.0.0.1:53130"), url),
+            ProxyCleanup::Keep
+        );
+        assert_eq!(
+            proxy_cleanup(Some("http://127.0.0.1:53129/"), url),
+            ProxyCleanup::Current
+        );
+        assert_eq!(
+            proxy_cleanup(Some("socks5://127.0.0.1:53129x"), url),
+            ProxyCleanup::Keep
+        );
+        assert_eq!(proxy_cleanup(None, url), ProxyCleanup::Legacy);
+    }
 
     /// The shell block is added once, is idempotent, keeps the user's own lines
     /// and comes out again exactly as it went in.
