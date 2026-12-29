@@ -35,6 +35,16 @@ russian.ViewLicense=Открыть текст лицензии на GitHub
 english.ViewLicense=View license on GitHub
 russian.CreateDesktopShortcut=Создать ярлык на рабочем столе
 english.CreateDesktopShortcut=Create a desktop shortcut
+russian.DeactivateMissingExe=Не найден ag_unlocker.exe. Переустановите AI Unlocker и повторите удаление.
+english.DeactivateMissingExe=Could not find ag_unlocker.exe. Reinstall AI Unlocker and try again.
+russian.DeactivateLaunchFail=Разрешите AI Unlocker отменить изменения в системе и повторите удаление.
+english.DeactivateLaunchFail=Could not start AI Unlocker deactivation. Uninstall aborted.
+russian.DeactivateBusy=Закройте Antigravity и AI Unlocker, затем повторите удаление.
+english.DeactivateBusy=Close Antigravity and any other AI Unlocker copies, then run the uninstall again.
+russian.DeactivateProfile=Для деактивации нужны права администратора той же учетной записи Windows, в которой установлен AI Unlocker.
+english.DeactivateProfile=Run deactivation with administrator rights under the same Windows account that installed AI Unlocker.
+russian.DeactivateFail=Не удалось отменить изменения. Запустите деактивацию в AI Unlocker и повторите удаление.
+english.DeactivateFail=Could not undo the changes. Run deactivation in AI Unlocker and try again.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopShortcut}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -101,24 +111,33 @@ begin
   Link.Save;
 end;
 
-function InitializeUninstall(): Boolean;
+procedure CurUninstallStepChanged(Step: TUninstallStep);
 var
   ExitCode: Integer;
-begin
-  Result := True;
-  if not FileExists(ExpandConstant('{localappdata}\AGUnlocker\paid-proxy-enabled')) then Exit;
-  if not ShellExec('runas', ExpandConstant('{app}\ag_unlocker.exe'), '--clear-paid-mode',
-                   '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then Result := False
-  else Result := ExitCode = 0;
-  if not Result then
-    MsgBox('Let AI Unlocker disable paid routing before uninstalling.',
-           mbError, MB_OK);
-end;
-
-procedure CurUninstallStepChanged(Step: TUninstallStep);
+  Args, ExePath: String;
 begin
   if Step <> usUninstall then Exit;
+  ExePath := ExpandConstant('{app}\ag_unlocker.exe');
+  Args := '--deactivate-for-uninstall "' + ExpandConstant('{localappdata}') + '"';
+
+  if not FileExists(ExePath) then
+    RaiseException(ExpandConstant('{cm:DeactivateMissingExe}'));
+
+  if not Exec(ExePath, Args, '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    RaiseException(ExpandConstant('{cm:DeactivateLaunchFail}'));
+
+  if ExitCode = 3 then
+    if not ShellExec('runas', ExePath, Args, '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+      RaiseException(ExpandConstant('{cm:DeactivateLaunchFail}'));
+
+  if ExitCode = 2 then
+    RaiseException(ExpandConstant('{cm:DeactivateBusy}'));
+  if ExitCode = 3 then
+    RaiseException(ExpandConstant('{cm:DeactivateProfile}'));
+  if ExitCode <> 0 then
+    RaiseException(ExpandConstant('{cm:DeactivateFail}'));
+
   if ManagedStartupShortcut() then
     if not DeleteFile(ExpandConstant('{userstartup}\AI Unlocker.lnk')) then
-      Log('Could not remove the AI Unlocker startup shortcut');
+      RaiseException(ExpandConstant('{cm:DeactivateFail}'));
 end;

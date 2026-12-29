@@ -23,6 +23,8 @@ pub const PATCH_ROOT_FLAG: &str = "--patch-root";
 
 /// The helper's other flag: take the patch off the install that follows.
 pub const UNPATCH_ROOT_FLAG: &str = "--unpatch-root";
+#[cfg(not(windows))]
+pub const DEACTIVATE_ROOT_FLAG: &str = "--deactivate-root";
 
 /// What taking the patch off one install did, file by file.
 #[derive(Debug, Default, PartialEq)]
@@ -82,6 +84,14 @@ pub fn needs_root(inst: &Path) -> bool {
     {
         !crate::utils::is_admin() && written_dirs(inst).iter().any(|d| !can_write(d))
     }
+}
+
+#[cfg(not(windows))]
+pub fn deactivation_needs_root(inst: &Path) -> bool {
+    let resources = crate::resources_dir(inst);
+    needs_root(inst) || (!crate::utils::is_admin()
+        && resources.join("app.asar.bak").try_exists().unwrap_or(true)
+        && !can_write(&resources))
 }
 
 /// The directories the patch creates its temps in: beside each binary it
@@ -303,13 +313,22 @@ fn parse_report(stdout: &str) -> Result<Elevated, String> {
 /// binary stayed patched, and the row read On again after every refresh.
 #[cfg(not(target_os = "windows"))]
 pub fn unpatch_as_root(inst: &Path) -> Result<Reverted, String> {
-    use std::process::Command;
+    unpatch_with_flag(inst, UNPATCH_ROOT_FLAG)
+}
+
+#[cfg(not(windows))]
+pub fn deactivate_as_root(inst: &Path) -> Result<Reverted, String> {
+    unpatch_with_flag(inst, DEACTIVATE_ROOT_FLAG)
+}
+
+#[cfg(not(windows))]
+fn unpatch_with_flag(inst: &Path, flag: &str) -> Result<Reverted, String> {
     let exe = std::env::current_exe().map_err(|e| format!("не найден путь к exe: {e}"))?;
-    let out = elevated_output(&exe, UNPATCH_ROOT_FLAG, inst).map_err(|e| {
+    let out = elevated_output(&exe, flag, inst).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             format!(
                 "установка принадлежит root, а pkexec в системе нет. Выполните в терминале: {}",
-                manual_command_for(UNPATCH_ROOT_FLAG, inst)
+                manual_command_for(flag, inst)
             )
         } else {
             format!("pkexec не запустился: {e}")
@@ -323,7 +342,7 @@ pub fn unpatch_as_root(inst: &Path) -> Result<Reverted, String> {
         (Some(126), _) => Err("пароль не введён — патч не снят".to_string()),
         (Some(127), _) => Err(format!(
             "окно запроса пароля недоступно. Выполните в терминале: {}",
-            manual_command_for(UNPATCH_ROOT_FLAG, inst)
+            manual_command_for(flag, inst)
         )),
         (code, _) => Err(format!(
             "снятие патча от имени root не удалось (код {}): {}",
@@ -339,7 +358,7 @@ pub fn unpatch_as_root(_inst: &Path) -> Result<Reverted, String> {
 }
 
 /// The helper's side of `unpatch_as_root`, run as root.
-pub fn run_unpatch_helper(arg: Option<String>) -> ! {
+pub fn run_unpatch_helper(arg: Option<String>, full: bool) -> ! {
     let Some(inst) = arg
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_dir())
@@ -347,7 +366,11 @@ pub fn run_unpatch_helper(arg: Option<String>) -> ! {
         println!("ERR\tне указана папка установки");
         std::process::exit(2);
     };
-    let done = revert_files(&inst);
+    let done = if full {
+        crate::deactivate::revert_install_files(&inst)
+    } else {
+        revert_files(&inst)
+    };
     println!("FILES\t{}", done.files);
     for e in &done.errors {
         println!("BAD\t{}", one_line(e));

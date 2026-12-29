@@ -25,6 +25,10 @@ fn read_header(file: &mut File) -> Option<AsarHeader> {
         header_size_bytes[15],
     ]);
 
+    let base_offset = u64::from(header_size) + 8;
+    if base_offset < u64::from(header_string_size) + 16 || base_offset > file.metadata().ok()?.len() {
+        return None;
+    }
     let mut header_bytes = vec![0u8; header_string_size as usize];
     file.read_exact(&mut header_bytes).ok()?;
 
@@ -33,8 +37,71 @@ fn read_header(file: &mut File) -> Option<AsarHeader> {
 
     Some(AsarHeader {
         tree,
-        base_offset: (header_size + 8) as u64,
+        base_offset,
     })
+}
+
+// Do not discard the backup if a failed update left only a truncated archive.
+pub(crate) fn has_app_archive(path: &Path) -> bool {
+    fn extent_ok(base: u64, node: &serde_json::Map<String, serde_json::Value>, len: u64) -> bool {
+        let Some(size) = node.get("size").and_then(|v| v.as_u64()) else {
+            return false;
+        };
+        let Some(offset) = node
+            .get("offset")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        base.checked_add(offset)
+            .and_then(|end| end.checked_add(size))
+            .is_some_and(|end| end <= len)
+    }
+
+    fn walk(node: &serde_json::Value, base: u64, len: u64) -> bool {
+        let Some(obj) = node.as_object() else {
+            return false;
+        };
+        if let Some(files) = obj.get("files") {
+            return files
+                .as_object()
+                .is_some_and(|m| m.values().all(|c| walk(c, base, len)));
+        }
+        if let Some(link) = obj.get("link") {
+            return link.is_string();
+        }
+        if obj.get("unpacked").and_then(|v| v.as_bool()) == Some(true) {
+            return true;
+        }
+        extent_ok(base, obj, len)
+    }
+
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Some(header) = read_header(&mut file) else {
+        return false;
+    };
+    let Some(len) = file.metadata().ok().map(|m| m.len()) else {
+        return false;
+    };
+    let Some(pkg) = header
+        .tree
+        .pointer("/files/package.json")
+        .and_then(|v| v.as_object())
+    else {
+        return false;
+    };
+    let packed =
+        !pkg.contains_key("link") && pkg.get("unpacked").and_then(|v| v.as_bool()) != Some(true);
+    packed
+        && pkg
+            .get("size")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|s| s > 0)
+        && extent_ok(header.base_offset, pkg, len)
+        && walk(&header.tree, header.base_offset, len)
 }
 
 /// Reads a single file out of an asar archive without unpacking it.
