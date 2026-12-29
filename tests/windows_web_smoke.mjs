@@ -2,19 +2,19 @@
 // no other connected extension profiles, Node and playwright-core. This prepares
 // the selected browser's native registration and cycles the shared extension
 // switch. Browser history and cookies live only in a new disposable profile.
-// node tests/windows_web_smoke.mjs <path-to-unlocker.exe> chrome|edge|yandex [--current]
+// node tests/windows_web_smoke.mjs <path-to-unlocker.exe> chrome|edge|yandex|vivaldi [--current]
 // --current uses the prepared registration and never writes to the shared switch.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const [binary, browser, option] = process.argv.slice(2);
 assert.equal(process.platform, "win32");
-assert.ok(binary && ["chrome", "edge", "yandex"].includes(browser), "Specify a test executable and browser");
+assert.ok(binary && ["chrome", "edge", "yandex", "vivaldi"].includes(browser), "Specify a test executable and browser");
 assert.ok(!option || option === "--current");
 const current = option === "--current";
 const { chromium } = createRequire(import.meta.url)("playwright-core");
@@ -24,6 +24,15 @@ const cli = (...args) => execFileSync(resolve(binary), ["--browser-web", ...args
 const initial = cli("--status");
 if (current) assert.ok(["FREE", "PAID"].includes(initial), "Select a route for the read-only test");
 else assert.equal(initial, "OFF", "Do not replace an active browser route");
+let vivaldiExe;
+if (browser === "vivaldi") {
+  // Fail before --prepare if Vivaldi is missing; never fall back to Chrome.
+  const roots = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+    .map(name => process.env[name])
+    .filter(p => typeof p === "string" && isAbsolute(p));
+  vivaldiExe = roots.map(p => join(p, "Vivaldi", "Application", "vivaldi.exe")).find(p => existsSync(p));
+  assert.ok(vivaldiExe, "Vivaldi not found under ProgramFiles, ProgramFiles(x86) or LOCALAPPDATA");
+}
 const dir = current ? join(process.env.LOCALAPPDATA, "AGUnlocker", "web-extension", "chromium") :
   cli("--prepare", browser);
 const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
@@ -37,6 +46,8 @@ const args = useCdp ? ["--enable-unsafe-extension-debugging"] :
   ["--load-extension=" + dir, "--disable-extensions-except=" + dir];
 const launch = browser === "yandex" ?
   { executablePath: join(process.env.ProgramFiles, "Yandex", "YandexBrowser", "Application", "browser.exe") } :
+  browser === "vivaldi" ?
+  { executablePath: vivaldiExe } :
   { channel: useCdp ? "chrome" : "msedge" };
 const context = await chromium.launchPersistentContext("", {
   ...launch, headless: true,
@@ -146,7 +157,7 @@ try {
     let manager;
     do {
       manager = (await pages()).find(t => !previous.has(t.targetId) &&
-        ["chrome://extensions/", "edge://extensions/", "browser://extensions/"].includes(t.url) &&
+        ["chrome://extensions/", "edge://extensions/", "browser://extensions/", "vivaldi://extensions/"].includes(t.url) &&
         t.title && t.title !== t.url);
       if (manager) break;
       await delay(150);

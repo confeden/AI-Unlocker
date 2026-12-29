@@ -16,7 +16,7 @@ public static class AiuSetupWindow {
 $executable = $env:AIU_SETUP_EXE
 $guide = $env:AIU_SETUP_GUIDE
 $address = $env:AIU_SETUP_ADDRESS
-if (!$guide -or !$executable -or $address -notin @('chrome://extensions/', 'edge://extensions/', 'browser://extensions/')) { exit 1 }
+if (!$guide -or !$executable -or $address -notin @('chrome://extensions/', 'edge://extensions/', 'browser://extensions/', 'vivaldi://extensions/')) { exit 1 }
 $yandex = $address -eq 'browser://extensions/'
 $field = if ($yandex) { 'SmartboxEditField' } else { 'OmniboxViewViews' }
 $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, $field)

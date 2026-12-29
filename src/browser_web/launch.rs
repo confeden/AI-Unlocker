@@ -17,6 +17,8 @@ pub(crate) fn setup_page(app: Browser) -> &'static str {
         Browser::Chrome => "chrome://extensions/",
         Browser::Edge => "edge://extensions/",
         Browser::Yandex => "browser://extensions/",
+        #[cfg(windows)]
+        Browser::Vivaldi => "vivaldi://extensions/",
         #[cfg(target_os = "linux")]
         Browser::Chromium => "chrome://extensions/",
         #[cfg(target_os = "linux")]
@@ -151,7 +153,8 @@ mod tests {
             [
                 "chrome://extensions/",
                 "edge://extensions/",
-                "browser://extensions/"
+                "browser://extensions/",
+                "vivaldi://extensions/"
             ]
         );
         for app in Browser::ALL {

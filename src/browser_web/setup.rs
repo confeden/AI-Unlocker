@@ -119,10 +119,9 @@ fn wide(text: &str) -> Vec<u16> {
 
 #[cfg(windows)]
 fn key_for(app: Browser) -> Vec<u16> {
-    // Yandex Browser on Windows reads Chrome and Chromium registrations,
-    // not Software\Yandex\YandexBrowser\NativeMessagingHosts.
+    // Yandex Browser and Vivaldi also read Chrome native host registrations.
     let vendor = match app {
-        Browser::Chrome | Browser::Yandex => r"Google\Chrome",
+        Browser::Chrome | Browser::Yandex | Browser::Vivaldi => r"Google\Chrome",
         Browser::Edge => r"Microsoft\Edge",
     };
     wide(&format!(r"Software\{vendor}\NativeMessagingHosts\{HOST}"))
@@ -604,6 +603,7 @@ mod tests {
         #[cfg(windows)]
         {
             assert_eq!(key_for(Browser::Yandex), key_for(Browser::Chrome));
+            assert_eq!(key_for(Browser::Vivaldi), key_for(Browser::Chrome));
             assert_ne!(key_for(Browser::Edge), key_for(Browser::Chrome));
         }
         let m = manifest();

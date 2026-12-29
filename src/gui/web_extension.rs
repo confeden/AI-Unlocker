@@ -278,7 +278,7 @@ impl Panel {
                 if cfg!(target_os = "linux") {
                     "Установите Google Chrome, Chromium, Microsoft Edge, Яндекс Браузер или Brave."
                 } else {
-                    "Установите Google Chrome, Microsoft Edge или Яндекс Браузер."
+                    "Установите Google Chrome, Microsoft Edge, Яндекс Браузер или Vivaldi."
                 },
             );
         } else {
@@ -514,6 +514,7 @@ mod tests {
             "Подключить Chrome",
             "Подключить Яндекс Браузер",
             "Подключить Edge",
+            "Подключить Vivaldi",
         ] {
             assert_eq!(
                 labels.iter().filter(|s| *s == expected).count(),

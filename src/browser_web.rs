@@ -467,6 +467,8 @@ fn from_browser_arg(s: &str) -> Option<Browser> {
         "chrome" => Some(Browser::Chrome),
         "edge" => Some(Browser::Edge),
         "yandex" => Some(Browser::Yandex),
+        #[cfg(windows)]
+        "vivaldi" => Some(Browser::Vivaldi),
         #[cfg(target_os = "linux")]
         "chromium" => Some(Browser::Chromium),
         #[cfg(target_os = "linux")]
@@ -489,7 +491,7 @@ fn invoke(args: &[String]) -> Result<String, String> {
         }
         _ => {
             #[cfg(windows)]
-            let usage = "AI Unlocker --browser-web --prepare chrome|edge|yandex | --off | --free | --paid | --status";
+            let usage = "AI Unlocker --browser-web --prepare chrome|edge|yandex|vivaldi | --off | --free | --paid | --status";
             #[cfg(target_os = "linux")]
             let usage = "AI Unlocker --browser-web --prepare chrome|chromium|edge|yandex|brave | --off | --free | --paid | --status";
             Err(usage.into())
@@ -623,6 +625,8 @@ mod tests {
         assert_eq!(from_browser_arg("chrome"), Some(Browser::Chrome));
         assert_eq!(from_browser_arg("edge"), Some(Browser::Edge));
         assert_eq!(from_browser_arg("yandex"), Some(Browser::Yandex));
+        #[cfg(windows)]
+        assert_eq!(from_browser_arg("vivaldi"), Some(Browser::Vivaldi));
         assert_eq!(from_browser_arg("firefox"), None);
     }
 
