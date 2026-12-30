@@ -843,6 +843,27 @@ fn main() {
             }
             return;
         }
+        if mode == paid_windows::REFRESH_SERVICES_FLAG {
+            let target = env::args().nth(2).unwrap_or_default();
+            let err_file = env::args_os().nth(3).map(PathBuf::from);
+            let sid = env::args().nth(4);
+            let result = paid_windows::check_worker_user_for(sid.as_deref(), "обновления службы")
+                .and_then(|()| match target.as_str() {
+                    "relay" => background::ensure_running(),
+                    "watchdog" => {
+                        background::ensure_installed().and_then(|()| background::enable_watchdog())
+                    }
+                    _ => Err("Неизвестная цель обновления службы.".into()),
+                });
+            if let Err(error) = result {
+                dns_forwarder::log_proxy(&error);
+                if let Some(path) = err_file {
+                    let _ = fs::write(path, &error);
+                }
+                std::process::exit(1);
+            }
+            return;
+        }
         if mode == "--clear-paid-mode" {
             std::process::exit(if paid_windows::disable().is_ok() { 0 } else { 1 });
         }

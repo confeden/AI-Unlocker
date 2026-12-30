@@ -1353,7 +1353,8 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
         widgets::card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0));
-                ui.label(egui::RichText::new("Проверяю систему…").size(15.0));
+                let message = app.busy.as_deref().unwrap_or("Проверяю систему…");
+                ui.label(egui::RichText::new(message).size(15.0));
             });
         });
         return;

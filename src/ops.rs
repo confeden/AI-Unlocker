@@ -563,6 +563,7 @@ fn run_worker(
     };
 
     settle_decline(&mut ctx);
+    let pre_paid_attempted = auto_update_outdated_services(&mut ctx);
     push_status(&mut ctx, Scan::Deep);
     ctx.busy(None);
 
@@ -601,7 +602,7 @@ fn run_worker(
         });
     }
 
-    let housekeeping_changed = startup_housekeeping(&mut ctx);
+    let housekeeping_changed = startup_housekeeping(&mut ctx, pre_paid_attempted);
     finish_startup_auto_patch(&mut ctx, housekeeping_changed);
 
     while let Ok(cmd) = rx.recv() {
@@ -1376,6 +1377,92 @@ fn load_or_rotate_paid_device() -> Result<crate::paid::Device, String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceRefreshTarget {
+    None,
+    Relay,
+    Watchdog,
+}
+
+fn pick_service_refresh_target(
+    outdated: bool,
+    after_install: bool,
+    copy_current: bool,
+    relay_installed: bool,
+    watchdog_installed: bool,
+) -> ServiceRefreshTarget {
+    if !outdated && (!after_install || copy_current) {
+        return ServiceRefreshTarget::None;
+    }
+    if relay_installed {
+        ServiceRefreshTarget::Relay
+    } else if watchdog_installed {
+        ServiceRefreshTarget::Watchdog
+    } else {
+        ServiceRefreshTarget::None
+    }
+}
+
+#[cfg(windows)]
+fn startup_paid_refresh(ctx: &mut Ctx, only_if_outdated: bool) -> bool {
+    let apps = crate::paid::active_apps();
+    if apps.is_empty() {
+        return false;
+    }
+    let outdated = background::relay_is_outdated();
+    if only_if_outdated && !outdated {
+        return false;
+    }
+    if !only_if_outdated && !outdated && crate::paid_windows::verify_kill_switch(&apps).is_ok() {
+        return false;
+    }
+    ctx.busy(Some(if outdated {
+        "Обновляем службу обхода и защиту PAID…"
+    } else {
+        "Настраиваем защиту PAID…"
+    }));
+    match crate::paid_windows::transition_apps_with_report(&apps) {
+        Ok(warning) => {
+            ctx.settings = Settings::load();
+            ctx.log(
+                Level::Ok,
+                if outdated {
+                    "Служба обхода и защита PAID обновлены автоматически."
+                } else {
+                    "Защита PAID применена автоматически."
+                },
+            );
+            if let Some(msg) = warning {
+                ctx.log(Level::Warn, msg);
+            }
+        }
+        Err(error) => ctx.log(
+            Level::Err,
+            format!("Автоматическая настройка защиты PAID: {error}"),
+        ),
+    }
+    ctx.busy(None);
+    true
+}
+
+fn auto_update_outdated_services(ctx: &mut Ctx) -> bool {
+    let outdated = background::relay_is_outdated();
+    let after_install = crate::update::started_after_install();
+    if !outdated && !after_install {
+        return false;
+    }
+    #[cfg(windows)]
+    if !crate::paid::active_apps().is_empty() {
+        return if outdated {
+            startup_paid_refresh(ctx, true)
+        } else {
+            false
+        };
+    }
+    refresh_installed_services(ctx, outdated, after_install);
+    false
+}
+
 /// The one thing that runs on its own, before the user has touched anything.
 ///
 /// `refresh_pinned_hosts` exists because the host routes that keep our queries
@@ -1384,43 +1471,19 @@ fn load_or_rotate_paid_device() -> Result<crate::paid::Device, String> {
 /// inside a tunnel it strips the rules outright (G29). In a console that was
 /// invisible and harmless; in a window it reads as the tool spontaneously
 /// disabling itself, so the flip is watched for and explained.
-fn startup_housekeeping(ctx: &mut Ctx) -> bool {
+fn startup_housekeeping(ctx: &mut Ctx, pre_paid_attempted: bool) -> bool {
     let mut changed = false;
     #[cfg(windows)]
     let _ = crate::launch_guard::uninstall();
     #[cfg(windows)]
-    let paid_startup = {
-        let apps = crate::paid::active_apps();
-        if apps.is_empty()
-            || (crate::paid_windows::verify_kill_switch(&apps).is_ok()
-                && !background::relay_is_outdated())
-        {
-            false
-        } else {
-            ctx.busy(Some("Настраиваем защиту PAID…"));
-            match crate::paid_windows::transition_apps_with_report(&apps) {
-                Ok(warning) => {
-                    ctx.settings = Settings::load();
-                    ctx.log(Level::Ok, "Защита PAID применена автоматически.");
-                    if let Some(msg) = warning {
-                        ctx.log(Level::Warn, msg);
-                    }
-                }
-                Err(error) => ctx.log(
-                    Level::Err,
-                    format!("Автоматическая настройка защиты PAID: {error}"),
-                ),
-            }
-            ctx.busy(None);
-            true
-        }
+    let paid_startup = if pre_paid_attempted {
+        false
+    } else {
+        startup_paid_refresh(ctx, false)
     };
     #[cfg(not(windows))]
     let paid_startup = false;
     if paid_startup {
-        changed = true;
-    }
-    if crate::update::started_after_install() && !paid_startup && refresh_installed_services(ctx) {
         changed = true;
     }
     if !cfg!(target_os = "windows") || !is_admin() {
@@ -1428,13 +1491,6 @@ fn startup_housekeeping(ctx: &mut Ctx) -> bool {
     }
     #[cfg(windows)]
     if matches!(crate::launch_guard::updater_busy(&crate::watchdog::updater_dirs()), Ok(false)) {
-        if ctx.settings.auto_patch_wanted()
-            && background::relay_is_outdated()
-            && background::is_watchdog_enabled()
-        {
-            set_watchdog(ctx, true);
-            changed = true;
-        }
         match crate::sidecar::reap_orphans() {
             Ok(n) if n > 0 => ctx.log(Level::Info, format!("Закрыто осиротевших процессов Antigravity: {n}")),
             Ok(_) => {},
@@ -1458,25 +1514,59 @@ fn startup_housekeeping(ctx: &mut Ctx) -> bool {
     changed
 }
 
-fn refresh_installed_services(ctx: &mut Ctx) -> bool {
-    let relay = background::is_enabled();
-    let watchdog = background::is_watchdog_enabled();
-    if !relay && !watchdog {
-        return false;
-    }
+fn refresh_installed_services(ctx: &mut Ctx, outdated: bool, after_install: bool) -> bool {
     #[cfg(windows)]
-    if !is_admin() {
-        ctx.log(Level::Info, "Для обновления фоновых служб перезапустите AI Unlocker от имени администратора.");
+    let relay_installed = background::is_enabled()
+        || (background::is_running() && crate::gate::read().is_some_and(|r| !r.is_stale()));
+    #[cfg(not(windows))]
+    let relay_installed = background::is_enabled() || background::is_running();
+    let watchdog_installed = background::is_watchdog_enabled();
+    let copy_current = background::installed_copy_is_current();
+    let target = pick_service_refresh_target(
+        outdated,
+        after_install,
+        copy_current,
+        relay_installed,
+        watchdog_installed,
+    );
+    if target == ServiceRefreshTarget::None {
         return false;
     }
+    let relay = target == ServiceRefreshTarget::Relay;
+    ctx.busy(Some(if relay {
+        "Обновляем службу обхода…"
+    } else {
+        "Обновляем службу автопатча…"
+    }));
+    #[cfg(windows)]
+    let result = if !is_admin() {
+        crate::paid_windows::refresh_services_elevated(relay)
+    } else if relay {
+        background::ensure_running()
+    } else {
+        background::ensure_installed().and_then(|()| background::enable_watchdog())
+    };
+    #[cfg(not(windows))]
     let result = if relay {
         background::ensure_running()
     } else {
-        background::enable_watchdog()
+        background::ensure_installed().and_then(|()| background::enable_watchdog())
     };
-    if let Err(error) = result {
-        ctx.log(Level::Warn, format!("Не удалось обновить фоновую службу: {error}"));
+    match result {
+        Ok(()) => ctx.log(
+            Level::Ok,
+            if relay {
+                "Служба обхода обновлена автоматически."
+            } else {
+                "Служба автопатча обновлена автоматически."
+            },
+        ),
+        Err(error) => ctx.log(
+            Level::Warn,
+            format!("Не удалось обновить фоновую службу: {error}"),
+        ),
     }
+    ctx.busy(None);
     true
 }
 
@@ -4203,6 +4293,44 @@ mod tests {
         assert!(
             logs_missing.iter().any(|m| m.contains("нет места для переменной прокси")),
             "{logs_missing:?}"
+        );
+    }
+
+    #[test]
+    fn pick_service_refresh_target_selects_only_enabled_stale_or_updated_services() {
+        // Normal startup: nothing outdated, not post-install -> no-op.
+        assert_eq!(
+            pick_service_refresh_target(false, false, false, true, true),
+            ServiceRefreshTarget::None
+        );
+        // Outdated relay -> refresh Relay even when copy bytes happen to match.
+        assert_eq!(
+            pick_service_refresh_target(true, false, true, true, true),
+            ServiceRefreshTarget::Relay
+        );
+        // Outdated watchdog-only -> never start the relay.
+        assert_eq!(
+            pick_service_refresh_target(true, false, false, false, true),
+            ServiceRefreshTarget::Watchdog
+        );
+        // Outdated with neither installed -> no-op.
+        assert_eq!(
+            pick_service_refresh_target(true, false, false, false, false),
+            ServiceRefreshTarget::None
+        );
+        // Post-install with identical copy -> no-op.
+        assert_eq!(
+            pick_service_refresh_target(false, true, true, true, false),
+            ServiceRefreshTarget::None
+        );
+        // Post-install with different copy -> refresh installed service.
+        assert_eq!(
+            pick_service_refresh_target(false, true, false, true, false),
+            ServiceRefreshTarget::Relay
+        );
+        assert_eq!(
+            pick_service_refresh_target(false, true, false, false, true),
+            ServiceRefreshTarget::Watchdog
         );
     }
 }

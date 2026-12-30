@@ -2506,13 +2506,58 @@ pub fn transition_apps_with_report(desired: &[PaidApp]) -> Result<Option<String>
     Err(clean_ps_error(&stderr, output.status))
 }
 
-pub(crate) fn check_worker_user(initiating_sid: Option<&str>) -> Result<(), String> {
+pub(crate) const REFRESH_SERVICES_FLAG: &str = "--refresh-services";
+
+pub(crate) fn refresh_services_elevated(relay: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let target = if relay { "relay" } else { "watchdog" };
+    let err_path =
+        crate::dns_forwarder::log_dir().join(format!("refresh-services-{}.err", std::process::id()));
+    if let Some(parent) = err_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::remove_file(&err_path);
+    let err_arg = err_path.to_string_lossy().replace('"', "");
+    let initiating_sid = crate::paid_firewall::current_sid()?;
+    let args = format!("{REFRESH_SERVICES_FLAG} {target} \"{err_arg}\" {initiating_sid}");
+    let script = build_elevated_worker_script(&exe, &args);
+    let output = crate::utils::powershell_within(
+        &format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; {script}"),
+        Duration::from_secs(75),
+    );
+    let worker_err = fs::read_to_string(&err_path).ok();
+    let _ = fs::remove_file(&err_path);
+    let output = output.ok_or("Windows не ответила при обновлении службы")?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if output.status.code() == Some(1223) || stderr.contains("AIU_UAC_CANCELLED") {
+        return Err("Нужны права администратора — запрос UAC отменён.".into());
+    }
+    if let Some(msg) = worker_err.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return Err(msg);
+    }
+    crate::dns_forwarder::log_proxy(&format!(
+        "refresh-services powershell failed ({}): {}",
+        output.status, stderr
+    ));
+    Err(clean_ps_error(&stderr, output.status))
+}
+
+pub(crate) fn check_worker_user_for(initiating_sid: Option<&str>, purpose: &str) -> Result<(), String> {
     if let Some(sid) = initiating_sid {
         if crate::paid_firewall::current_sid()? != sid {
-            return Err("Для настройки PAID нужны права администратора той же учётной записи Windows.".into());
+            return Err(format!(
+                "Для {purpose} нужны права администратора той же учётной записи Windows."
+            ));
         }
     }
     Ok(())
+}
+
+pub(crate) fn check_worker_user(initiating_sid: Option<&str>) -> Result<(), String> {
+    check_worker_user_for(initiating_sid, "настройки PAID")
 }
 
 fn policy_file() -> PathBuf {
@@ -4413,6 +4458,23 @@ mod tests {
         assert!(check_worker_user(Some(&current)).is_ok());
         assert!(check_worker_user(Some("unknown initiating account")).is_err());
         assert!(check_worker_user(None).is_ok());
+    }
+
+    #[test]
+    fn check_worker_user_for_names_purpose_and_script_uses_refresh_flag() {
+        let err = check_worker_user_for(Some("unknown initiating account"), "обновления службы")
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "Для обновления службы нужны права администратора той же учётной записи Windows."
+        );
+        let script = build_elevated_worker_script(
+            Path::new(r"C:\Program Files\AI Unlocker\ag_unlocker.exe"),
+            &format!("{REFRESH_SERVICES_FLAG} relay \"C:\\err.txt\" S-1-5-21-1"),
+        );
+        assert!(script.contains(REFRESH_SERVICES_FLAG));
+        assert!(script.contains("-Verb RunAs"));
+        assert!(script.contains("-WindowStyle Hidden"));
     }
 
     #[test]

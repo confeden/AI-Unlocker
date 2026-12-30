@@ -999,9 +999,12 @@ mod windows_impl {
     /// alive, so `ensure_running` would leave the *previous* exe installed. That
     /// is how a build that fixes a background bug would keep reproducing it - the
     /// running relay is still the old one.
-    fn installed_copy_is_current() -> bool {
+    pub fn installed_copy_is_current() -> bool {
         match env::current_exe() {
-            Ok(src) => same_file_bytes(&src, &installed_exe()),
+            Ok(src) => {
+                let dst = installed_exe();
+                src == dst || same_file_bytes(&src, &dst)
+            }
             Err(_) => false,
         }
     }
@@ -1024,7 +1027,7 @@ mod windows_impl {
     /// build. Cheap when everything is already current, so the patch flow can call
     /// it every time.
     pub fn ensure_running() -> Result<(), String> {
-        if is_enabled() && is_running() && installed_copy_is_current() {
+        if is_enabled() && is_running() && installed_copy_is_current() && !relay_is_outdated() {
             on_relay_started();
             return remove_watchdog_task();
         }
@@ -1052,6 +1055,9 @@ mod windows_impl {
             return ensure_running();
         }
         if installed_copy_is_current() {
+            if relay_is_outdated() {
+                dns_forwarder::record_version();
+            }
             return Ok(());
         }
         let src = env::current_exe().map_err(|e| format!("не найден путь к exe: {}", e))?;
@@ -1557,12 +1563,20 @@ mod unix_impl {
         false
     }
 
+    pub fn installed_copy_is_current() -> bool {
+        std::env::current_exe().is_ok_and(|src| {
+            let exe = installed_exe();
+            src == exe || same_contents(&src, &exe)
+        })
+    }
+
     /// Installs the exe under the XDG data dir, writes a systemd **user** unit that
     /// runs it with `--proxy`, and starts it. No root: `systemctl --user` targets
     /// the caller's own session manager, which is why the whole Linux flow runs
     /// unprivileged (and "Run as a Program" works without a password prompt).
     #[cfg(not(target_os = "macos"))]
     pub fn ensure_running() -> Result<(), String> {
+        let outdated = relay_is_outdated();
         let replaced = install_copy()?;
 
         let up = unit_path();
@@ -1586,7 +1600,7 @@ mod unix_impl {
         }
         // `enable --now` leaves a unit that is already running alone, so a copy
         // just replaced would sit unused until the next login.
-        if (replaced || unit_changed) && !systemctl(&["restart", UNIT_NAME]) {
+        if (replaced || unit_changed || outdated) && !systemctl(&["restart", UNIT_NAME]) {
             return Err(
                 "новая версия прокси записана, но служба не перезапустилась (systemctl --user)"
                     .to_string(),
@@ -1594,9 +1608,11 @@ mod unix_impl {
         }
         // The watcher runs the same copy: left on the old inode it would keep
         // the previous version's patch routines until the next login.
-        if replaced && is_watchdog_enabled() {
+        if (replaced || outdated) && is_watchdog_enabled() {
             systemctl(&["restart", WATCHDOG_UNIT_NAME]);
         }
+        #[cfg(target_os = "linux")]
+        crate::dns_forwarder::record_version();
         Ok(())
     }
 
@@ -1685,6 +1701,7 @@ mod unix_impl {
     /// 400 bypass on.
     #[cfg(not(target_os = "macos"))]
     pub fn enable_watchdog() -> Result<(), String> {
+        let outdated = relay_is_outdated();
         let replaced = install_copy()?;
         let up = watchdog_unit_path();
         if let Some(p) = up.parent() {
@@ -1697,11 +1714,16 @@ mod unix_impl {
         if !systemctl(&["enable", "--now", WATCHDOG_UNIT_NAME]) {
             return Err("не удалось запустить systemd-юнит (systemctl --user)".to_string());
         }
-        if (replaced || unit_changed) && !systemctl(&["restart", WATCHDOG_UNIT_NAME]) {
+        if (replaced || unit_changed || outdated) && !systemctl(&["restart", WATCHDOG_UNIT_NAME]) {
             return Err(
                 "автопатч записан, но служба не перезапустилась (systemctl --user)".to_string(),
             );
         }
+        if replaced && is_enabled() {
+            systemctl(&["restart", UNIT_NAME]);
+        }
+        #[cfg(target_os = "linux")]
+        crate::dns_forwarder::record_version();
         Ok(())
     }
 
