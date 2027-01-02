@@ -7,7 +7,7 @@
 //! it - stops, the model request dies on `proxyconnect tcp: dial tcp
 //! 127.0.0.1:53129 … actively refused` (field report, 2026-11-08). The variable
 //! is read here out of each process's own environment block, so only the
-//! processes that really hold it are restarted.
+//! editors that still hold it appear in the restart warning.
 
 /// One running process whose environment still names the variable.
 #[derive(Debug, Clone)]
@@ -15,8 +15,6 @@ pub struct Holder {
     pub pid: u32,
     /// Image name, e.g. `Antigravity.exe`.
     pub name: String,
-    /// Full image path, when it could be read.
-    pub path: Option<std::path::PathBuf>,
 }
 
 /// Value of `name` in a Windows environment block (`NAME=VALUE\0…\0\0`, UTF-16).
@@ -69,12 +67,8 @@ pub fn holders(name: &str) -> Vec<Holder> {
         .into_iter()
         .filter(|(pid, _, _)| *pid != own && *pid != 0)
         .filter_map(|(pid, _, image)| {
-            let (block, path) = win::environment_of(pid)?;
-            block_has_var(&block, name).then_some(Holder {
-                pid,
-                name: image,
-                path,
-            })
+            let (block, _) = win::environment_of(pid)?;
+            block_has_var(&block, name).then_some(Holder { pid, name: image })
         })
         .collect()
 }

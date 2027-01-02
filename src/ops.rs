@@ -3463,7 +3463,7 @@ fn disable_dns(ctx: &mut Ctx) {
         // running Antigravity got its copy of the variable at launch and keeps
         // handing it to its language server, so the next request dies on
         // `proxyconnect … actively refused` until it is restarted.
-        restart_stale_holders(ctx);
+        warn_stale_holders(ctx);
     }
 }
 
@@ -3484,75 +3484,30 @@ const EXTENSION_HOSTS: [&str; 5] = [
     "VSCodium.exe",
 ];
 
-/// Restarts the Antigravity windows whose environment still names the proxy
-/// that was just switched off, and names every other program that holds it.
-fn restart_stale_holders(ctx: &mut Ctx) {
-    let holders = crate::stale_env::holders(endpoint::PROXY_ENV_VAR);
-    if holders.is_empty() {
-        return;
-    }
-    let mut shells: Vec<std::path::PathBuf> = Vec::new();
-    let mut others: Vec<String> = Vec::new();
-    for h in &holders {
-        if AG_SHELLS.iter().any(|s| s.eq_ignore_ascii_case(&h.name)) {
-            if let Some(p) = &h.path {
-                if !shells.contains(p) {
-                    shells.push(p.clone());
-                }
-            }
-        } else if EXTENSION_HOSTS
-            .iter()
-            .any(|e| e.eq_ignore_ascii_case(&h.name))
-            && !others.contains(&h.name)
-        {
-            others.push(h.name.clone());
-        }
-    }
-    if !shells.is_empty() {
-        ctx.log(
-            Level::Step,
-            "Перезапуск Antigravity: он запомнил адрес выключенного прокси",
-        );
-        patch_binary::kill_affected_processes();
-        for path in &shells {
-            launch_clean(path, endpoint::PROXY_ENV_VAR);
-        }
-        ctx.log(
-            Level::Ok,
-            "Antigravity перезапущен и обращается к Google напрямую.",
-        );
-    }
-    // Only when the extension's backend is actually running: every editor
-    // started while the bypass was on holds the variable, used or not.
+fn stale_editors(holders: &[crate::stale_env::Holder]) -> Vec<&'static str> {
     let agy_runs = holders
         .iter()
         .any(|h| h.name.eq_ignore_ascii_case("agy.exe"));
-    if agy_runs && !others.is_empty() {
+    AG_SHELLS
+        .iter()
+        .chain(EXTENSION_HOSTS.iter().filter(|_| agy_runs))
+        .copied()
+        .filter(|name| holders.iter().any(|h| h.name.eq_ignore_ascii_case(name)))
+        .collect()
+}
+
+// A second launch would just hand control back to the running editor.
+fn warn_stale_holders(ctx: &mut Ctx) {
+    let editors = stale_editors(&crate::stale_env::holders(endpoint::PROXY_ENV_VAR));
+    if !editors.is_empty() {
         ctx.log(
-            Level::Info,
+            Level::Warn,
             format!(
-                "Расширение Antigravity помнит адрес выключенного прокси — перезапустите {}.",
-                others.join(", ")
+                "Редактор запомнил адрес выключенного прокси. Сохраните файлы и перезапустите {}.",
+                editors.join(", ")
             ),
         );
     }
-}
-
-/// Starts `path` without `var` in its environment. From an elevated window it
-/// goes through `explorer.exe`, so it runs unelevated with the user's current
-/// environment, which no longer has the variable.
-fn launch_clean(path: &std::path::Path, var: &str) {
-    #[cfg(target_os = "windows")]
-    if is_admin() {
-        let mut cmd = std::process::Command::new("explorer.exe");
-        cmd.arg(path);
-        if crate::utils::no_window(&mut cmd).spawn().is_ok() {
-            return;
-        }
-    }
-    let mut cmd = std::process::Command::new(path);
-    cmd.env_remove(var);
-    let _ = cmd.spawn();
 }
 
 /// Takes the relay service down for good, with auto-patch kept.
@@ -3655,7 +3610,7 @@ fn release_route_carrier(ctx: &mut Ctx) {
     if endpoint::proxy_env_is_ours() {
         disable_local_proxy(ctx);
     }
-    restart_stale_holders(ctx);
+    warn_stale_holders(ctx);
 }
 
 /// `routes_want_relay` minus the proxy variable's own wish: a route's carrier
@@ -3975,6 +3930,34 @@ pub fn resolve_manual_path(raw: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_proxy_warning_names_only_affected_editors() {
+        let holder = |pid: u32, name: &str| crate::stale_env::Holder {
+            pid,
+            name: name.to_string(),
+        };
+        let with_agy = [
+            holder(1, "antigravity.exe"),
+            holder(2, "Antigravity.exe"),
+            holder(3, "Antigravity IDE.exe"),
+            holder(4, "Code.exe"),
+            holder(5, "notepad.exe"),
+            holder(6, "agy.exe"),
+        ];
+        assert_eq!(
+            stale_editors(&with_agy),
+            ["Antigravity.exe", "Antigravity IDE.exe", "Code.exe"]
+        );
+
+        let without_agy = [
+            holder(1, "antigravity.exe"),
+            holder(2, "Antigravity.exe"),
+            holder(3, "Cursor.exe"),
+            holder(4, "notepad.exe"),
+        ];
+        assert_eq!(stale_editors(&without_agy), ["Antigravity.exe"]);
+    }
 
     #[test]
     fn terminal_colours_do_not_reach_the_window() {
