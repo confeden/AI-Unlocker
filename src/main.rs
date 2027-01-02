@@ -79,6 +79,7 @@ mod proxy;
 mod relay_traffic;
 mod resolvers;
 mod routes;
+mod secret_file;
 mod settings;
 mod stale_env;
 mod telemetry;
