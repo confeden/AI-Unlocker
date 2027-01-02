@@ -480,6 +480,26 @@ impl Engine {
         Ok(())
     }
 
+    fn allow_udp_direct(&self, identity: FWPM_FILTER_CONDITION0) -> Result<(), String> {
+        let udp = condition(
+            FWPM_CONDITION_IP_PROTOCOL,
+            FWP_MATCH_EQUAL,
+            FWP_UINT8,
+            FWP_CONDITION_VALUE0_0 { uint8: 17 },
+        );
+        // Soft permits (no CLEAR_ACTION_RIGHT) at weight 15 override lower-weight
+        // blocks inside this sublayer only; external kill switches can still veto.
+        for layer in [
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+        ] {
+            self.filter(layer, &mut [identity, udp], FWP_ACTION_PERMIT)?;
+        }
+        Ok(())
+    }
+
     fn allow_only_proxy(
         &self,
         identity: FWPM_FILTER_CONDITION0,
@@ -813,6 +833,17 @@ impl AppId {
             FWP_CONDITION_VALUE0_0 { byteBlob: self.0 },
         )
     }
+}
+
+fn is_skydive_exe(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Skydive.exe"))
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("skydive"))
 }
 
 pub(super) fn app_id_string(path: &Path) -> Result<String, String> {
@@ -1331,6 +1362,11 @@ pub(super) fn install(
                             false,
                             false,
                         )?;
+                        if is_skydive_exe(path) {
+                            guard.allow_udp_direct(
+                                AppId::from_path(path)?.condition(FWP_MATCH_EQUAL),
+                            )?;
+                        }
                     }
                     guard.reserve_listener(&relay_owners, port)?;
                     receipt = guard.seal_guard(port)?;
@@ -1728,6 +1764,65 @@ pub(super) fn verify_receipt_families(expected: &str) -> Result<HashSet<String>,
         .collect())
 }
 
+pub(super) fn receipt_allows_udp(expected: &str, exe: &Path) -> Result<bool, String> {
+    let (nonce, count) =
+        parse_receipt(expected).ok_or("Недействительный идентификатор правил ChatGPT Desktop")?;
+    let want_app_id = app_id_string(exe)?;
+    let layer = guard_sublayer(&current_sid()?);
+    let engine = Engine::open(layer, true)?;
+    let mut udp_layers: u8 = 0;
+    for index in 0..count {
+        let key = guard_filter_key(nonce, index, false);
+        let mut filter = null_mut();
+        check(
+            unsafe { FwpmFilterGetByKey0(engine.session.0, &key, &mut filter) },
+            "FwpmFilterGetByKey0 (ChatGPT Desktop)",
+        )?;
+        let installed = unsafe { &*filter };
+        let active_permit = guid_value(&installed.subLayerKey) == guid_value(&layer)
+            && installed.flags & (FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_DISABLED)
+                == FWPM_FILTER_FLAG_PERSISTENT
+            && installed.action.r#type == FWP_ACTION_PERMIT;
+        if active_permit && installed.numFilterConditions > 0 && !installed.filterCondition.is_null()
+        {
+            let conds = unsafe {
+                std::slice::from_raw_parts(
+                    installed.filterCondition,
+                    installed.numFilterConditions as usize,
+                )
+            };
+            let mut app_match = false;
+            let mut udp_match = false;
+            for cond in conds {
+                let field = guid_value(&cond.fieldKey);
+                if field == guid_value(&FWPM_CONDITION_ALE_APP_ID)
+                    && cond.matchType == FWP_MATCH_EQUAL
+                    && cond.conditionValue.r#type == FWP_BYTE_BLOB_TYPE
+                {
+                    if let Some(id) =
+                        decode_app_id_blob(unsafe { cond.conditionValue.Anonymous.byteBlob })
+                    {
+                        if id.eq_ignore_ascii_case(&want_app_id) {
+                            app_match = true;
+                        }
+                    }
+                } else if field == guid_value(&FWPM_CONDITION_IP_PROTOCOL)
+                    && cond.matchType == FWP_MATCH_EQUAL
+                    && cond.conditionValue.r#type == FWP_UINT8
+                    && unsafe { cond.conditionValue.Anonymous.uint8 } == 17
+                {
+                    udp_match = true;
+                }
+            }
+            if app_match && udp_match {
+                udp_layers |= ale_layer_bit(&installed.layerKey);
+            }
+        }
+        free(filter);
+    }
+    Ok(udp_layers == 0b1111)
+}
+
 pub(super) fn verify_receipt(expected: &str) -> Result<(), String> {
     verify_receipt_families(expected).map(|_| ())
 }
@@ -2077,5 +2172,76 @@ Write-Output ('S-1-5-80-' + ((0..4 | ForEach-Object { [BitConverter]::ToUInt32($
 
         fixture.remove().unwrap();
         TcpStream::connect_timeout(&other_addr, Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn skydive_exe_matcher_requires_skydive_dir_and_filename() {
+        assert!(is_skydive_exe(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\resources\skydive\Skydive.exe"
+        )));
+        assert!(is_skydive_exe(Path::new(
+            r"C:\Temp\SKYDIVE\skydive.exe"
+        )));
+        assert!(!is_skydive_exe(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"
+        )));
+        assert!(!is_skydive_exe(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\resources\Skydive.exe"
+        )));
+        assert!(!is_skydive_exe(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\resources\skydive\codex.exe"
+        )));
+    }
+
+    #[test]
+    #[ignore = "requires administrator rights and a live Windows BFE (uses a dynamic non-persistent sublayer)"]
+    fn live_skydive_udp_permit_allows_udp_and_blocks_external_tcp() {
+        let own = AppId::from_path(&std::env::current_exe().unwrap()).unwrap();
+        let layer = GUID::from_u128(0x7a2f1d6c_4b9e_4d8a_9c12_8f3e5a6b7c8d);
+        let engine = Engine::open(layer, false).unwrap();
+
+        let allowed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let blocked_tcp = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let allowed_addr = allowed.local_addr().unwrap();
+        let blocked_addr = blocked_tcp.local_addr().unwrap();
+        let udp_srv = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        udp_srv
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let udp_srv_addr = udp_srv.local_addr().unwrap();
+        let udp_cli = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+
+        engine
+            .transaction(|| {
+                engine.add_sublayer()?;
+                engine.allow_only_proxy(
+                    own.condition(FWP_MATCH_EQUAL),
+                    allowed_addr.port(),
+                    None,
+                    false,
+                    false,
+                )?;
+                engine.allow_udp_direct(own.condition(FWP_MATCH_EQUAL))
+            })
+            .unwrap();
+
+        // Allowed loopback TCP works.
+        TcpStream::connect_timeout(&allowed_addr, Duration::from_secs(2)).unwrap();
+
+        // Unauthorized loopback TCP and external TCP remain strictly blocked.
+        let err = TcpStream::connect_timeout(&blocked_addr, Duration::from_secs(2)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(10013), "loopback tcp: {err}");
+        let away_tcp: std::net::SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let err = TcpStream::connect_timeout(&away_tcp, Duration::from_secs(2)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(10013), "external tcp: {err}");
+
+        // UDP loopback round-trip succeeds and external UDP connect is not blocked with 10013.
+        udp_cli.send_to(b"sky", udp_srv_addr).unwrap();
+        let mut buf = [0u8; 8];
+        let (n, _) = udp_srv.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"sky");
+        let away_udp = UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+        away_udp.connect("192.0.2.1:3478").unwrap();
+        drop(engine);
     }
 }

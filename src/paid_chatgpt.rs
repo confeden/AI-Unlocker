@@ -53,7 +53,7 @@ foreach ($p in $procs) {
     if ($p.ExecutablePath -like '*\WindowsApps\OpenAI.*\*' -or
         $p.ExecutablePath -like '*\packages\app-server-daemon\*') {
         Write-Output ('chatgpt-image=' + $p.ExecutablePath)
-    } elseif (!$p.ExecutablePath -and $p.Name -in @('ChatGPT.exe', 'ChatGPT Classic.exe', 'Codex.exe')) {
+    } elseif (!$p.ExecutablePath -and $p.Name -in @('ChatGPT.exe', 'ChatGPT Classic.exe', 'Codex.exe', 'Skydive.exe')) {
         Write-Output 'chatgpt-desktop'
     }
 }
@@ -1205,19 +1205,497 @@ fn image_in_verified_package(image: &Path, packages: &[Package]) -> bool {
     })
 }
 
+const SKYDIVE_EXE_NAME: &str = "Skydive.exe";
+const SKYDIVE_RELAUNCH_COOLDOWN: Duration = Duration::from_secs(15);
+const SKYDIVE_TEMP_ENV_WAIT: Duration = Duration::from_secs(8);
+const SKYDIVE_PROXY_ENV_KEYS: [&str; 5] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "WS_PROXY",
+    "WSS_PROXY",
+];
+const SKYDIVE_NO_PROXY_KEY: &str = "NO_PROXY";
+const SKYDIVE_NO_PROXY_VALUE: &str = "localhost,127.0.0.1,::1";
+
+fn is_skydive_image(image: &Path) -> bool {
+    image
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(SKYDIVE_EXE_NAME))
+        && image
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("skydive"))
+        && is_image(image)
+}
+
+fn select_skydive_manifest_app(xml: &str) -> Option<String> {
+    let mut rest = xml;
+    while let Some((lt, gt)) = find_xml_open_tag(rest, "Application", false) {
+        let tag = &rest[lt..gt];
+        let is_empty = tag.trim_end().ends_with('/');
+        let after_tag = &rest[gt + 1..];
+        let (block, next_rest) = if is_empty {
+            ("", after_tag)
+        } else {
+            let block_end = find_matching_close_tag(after_tag, "Application", false)
+                .unwrap_or(after_tag.len());
+            (&after_tag[..block_end], &after_tag[block_end..])
+        };
+        rest = next_rest;
+
+        let Some(id) = xml_attr(tag, "Id").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let params_match = xml_attr_local(tag, "Parameters")
+            .is_some_and(|p| contains_bytes_ignore_ascii_case(p.as_bytes(), b"--open-skydive"));
+        let block_match = contains_bytes_ignore_ascii_case(block.as_bytes(), b"skydive.exe");
+        let exe_match = xml_attr(tag, "Executable")
+            .is_some_and(|e| contains_bytes_ignore_ascii_case(e.as_bytes(), b"skydive.exe"));
+        if params_match || block_match || exe_match {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+fn package_root_and_family(image: &Path) -> Option<(PathBuf, String)> {
+    let mut parts = image.components();
+    let mut pkg_root = PathBuf::new();
+    let mut full_name = None;
+    while let Some(part) = parts.next() {
+        pkg_root.push(part);
+        if part.as_os_str().eq_ignore_ascii_case("WindowsApps") {
+            if let Some(full) = parts.next() {
+                pkg_root.push(full);
+                full_name = full.as_os_str().to_str().map(str::to_owned);
+            }
+            break;
+        }
+    }
+    let full = full_name?;
+    let (name, _) = full.split_once('_')?;
+    let (_, publisher) = full.rsplit_once("__")?;
+    Some((pkg_root, format!("{name}_{publisher}")))
+}
+
+fn skydive_aumid_for_image(image: &Path) -> Option<String> {
+    let (pkg_root, family) = package_root_and_family(image)?;
+    let xml = fs::read_to_string(pkg_root.join("AppxManifest.xml")).ok()?;
+    let app_id = select_skydive_manifest_app(&xml)?;
+    Some(format!("{family}!{app_id}"))
+}
+
+fn skydive_aumid_for_package(pkg: &Package) -> Option<String> {
+    let xml = match pkg.applications_xml.as_deref() {
+        Some(text) if !text.is_empty() => std::borrow::Cow::Borrowed(text),
+        _ => std::borrow::Cow::Owned(fs::read_to_string(pkg.root.join("AppxManifest.xml")).ok()?),
+    };
+    let app_id = select_skydive_manifest_app(&xml)?;
+    Some(format!("{}!{app_id}", pkg.family))
+}
+
+fn spawn_skydive_aumid(aumid: &str) -> Result<(), String> {
+    Command::new("explorer.exe")
+        .arg(format!("shell:AppsFolder\\{aumid}"))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Не удалось запустить Skydive ({aumid}): {e}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SkydiveEnvBackup {
+    proxy_url: String,
+    no_proxy_value: String,
+    prior: Vec<(String, Option<String>)>,
+}
+
+fn skydive_env_backup_path() -> PathBuf {
+    crate::dns_forwarder::log_dir().join("skydive-env-restore.json")
+}
+
+fn normalize_proxy_url(value: &str) -> String {
+    value.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn is_allowed_skydive_proxy_value(value: &str, paid_url: &str, our_urls: &[String]) -> bool {
+    let norm = normalize_proxy_url(value);
+    norm == normalize_proxy_url(paid_url)
+        || our_urls.iter().any(|u| normalize_proxy_url(u) == norm)
+}
+
+fn plan_skydive_temp_env(
+    current: &[(String, Option<String>)],
+    paid_url: &str,
+    our_urls: &[String],
+) -> Result<SkydiveEnvBackup, String> {
+    let find_val = |key: &str| -> Option<String> {
+        current
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .and_then(|(_, v)| v.clone())
+    };
+    for key in SKYDIVE_PROXY_ENV_KEYS {
+        if let Some(val) = find_val(key).filter(|v| !v.trim().is_empty()) {
+            if !is_allowed_skydive_proxy_value(&val, paid_url, our_urls) {
+                return Err(format!(
+                    "В HKCU\\Environment уже задан сторонний прокси {key}={val}; Skydive не перезаписан."
+                ));
+            }
+        }
+    }
+    let mut prior = Vec::with_capacity(SKYDIVE_PROXY_ENV_KEYS.len() + 1);
+    for key in SKYDIVE_PROXY_ENV_KEYS {
+        prior.push((key.to_owned(), find_val(key)));
+    }
+    prior.push((SKYDIVE_NO_PROXY_KEY.to_owned(), find_val(SKYDIVE_NO_PROXY_KEY)));
+    Ok(SkydiveEnvBackup {
+        proxy_url: paid_url.to_owned(),
+        no_proxy_value: SKYDIVE_NO_PROXY_VALUE.to_owned(),
+        prior,
+    })
+}
+
+fn plan_skydive_env_restore(
+    backup: &SkydiveEnvBackup,
+    current: &[(String, Option<String>)],
+) -> Vec<(String, Option<String>)> {
+    let mut updates = Vec::new();
+    for (key, prior_val) in &backup.prior {
+        let cur_val = current
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .and_then(|(_, v)| v.as_deref());
+        let expected_temp = if key.eq_ignore_ascii_case(SKYDIVE_NO_PROXY_KEY) {
+            backup.no_proxy_value.as_str()
+        } else {
+            backup.proxy_url.as_str()
+        };
+        if cur_val.is_some_and(|v| v.eq_ignore_ascii_case(expected_temp)) {
+            updates.push((key.clone(), prior_val.clone()));
+        }
+    }
+    updates
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn skydive_all_env_keys() -> [&'static str; 6] {
+    [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "WS_PROXY",
+        "WSS_PROXY",
+        SKYDIVE_NO_PROXY_KEY,
+    ]
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn read_hkcu_env_values(keys: &[&str]) -> Result<Vec<(String, Option<String>)>, String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ,
+        REG_SZ,
+    };
+    let subkey: Vec<u16> = "Environment".encode_utf16().chain([0]).collect();
+    let mut hkey = std::ptr::null_mut();
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status != ERROR_SUCCESS {
+        return Err(format!("RegOpenKeyExW(HKCU\\Environment, READ): {status}"));
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    let res = (|| -> Result<(), String> {
+        for &key in keys {
+            let name: Vec<u16> = key.encode_utf16().chain([0]).collect();
+            let mut kind = 0u32;
+            let mut byte_len = 0u32;
+            let q = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    &mut kind,
+                    std::ptr::null_mut(),
+                    &mut byte_len,
+                )
+            };
+            if q == ERROR_FILE_NOT_FOUND {
+                out.push((key.to_owned(), None));
+                continue;
+            }
+            if q != ERROR_SUCCESS && q != ERROR_MORE_DATA {
+                return Err(format!("RegQueryValueExW({key}) size: {q}"));
+            }
+            if kind != REG_SZ && kind != REG_EXPAND_SZ {
+                out.push((key.to_owned(), None));
+                continue;
+            }
+            let mut buf = vec![0u8; byte_len as usize];
+            let q2 = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    &mut kind,
+                    buf.as_mut_ptr(),
+                    &mut byte_len,
+                )
+            };
+            if q2 != ERROR_SUCCESS {
+                return Err(format!("RegQueryValueExW({key}) data: {q2}"));
+            }
+            let valid = (byte_len as usize).min(buf.len());
+            let mut wide: Vec<u16> = buf[..valid]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            while wide.last() == Some(&0) {
+                wide.pop();
+            }
+            out.push((key.to_owned(), Some(String::from_utf16_lossy(&wide))));
+        }
+        Ok(())
+    })();
+    unsafe { RegCloseKey(hkey) };
+    res.map(|()| out)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn apply_hkcu_env_updates(updates: &[(String, Option<String>)]) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let subkey: Vec<u16> = "Environment".encode_utf16().chain([0]).collect();
+    let mut hkey = std::ptr::null_mut();
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+    if status != ERROR_SUCCESS {
+        return Err(format!("RegOpenKeyExW(HKCU\\Environment, WRITE): {status}"));
+    }
+    let mut first_err: Option<String> = None;
+    for (key, value) in updates {
+        let name: Vec<u16> = key.encode_utf16().chain([0]).collect();
+        let rc = match value {
+            Some(val) => {
+                let wide: Vec<u16> = val.encode_utf16().chain([0]).collect();
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2)
+                };
+                unsafe {
+                    RegSetValueExW(
+                        hkey,
+                        name.as_ptr(),
+                        0,
+                        REG_SZ,
+                        bytes.as_ptr(),
+                        bytes.len() as u32,
+                    )
+                }
+            }
+            None => {
+                let rc = unsafe { RegDeleteValueW(hkey, name.as_ptr()) };
+                if rc == ERROR_FILE_NOT_FOUND {
+                    ERROR_SUCCESS
+                } else {
+                    rc
+                }
+            }
+        };
+        if rc != ERROR_SUCCESS && first_err.is_none() {
+            first_err = Some(format!("HKCU\\Environment[{key}] update failed: {rc}"));
+        }
+    }
+    unsafe { RegCloseKey(hkey) };
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn broadcast_env_change() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+    let env: Vec<u16> = "Environment".encode_utf16().chain([0]).collect();
+    let mut result = 0usize;
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            env.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            5_000,
+            &mut result,
+        );
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn recover_skydive_env(log: &dyn Fn(&str)) {
+    let path = skydive_env_backup_path();
+    let raw = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            log(&format!("Skydive env backup read failed ({}): {e}", path.display()));
+            return;
+        }
+    };
+    let backup: SkydiveEnvBackup = match serde_json::from_str(&raw) {
+        Ok(b) => b,
+        Err(e) => {
+            log(&format!("Skydive env backup invalid ({}): {e}", path.display()));
+            return;
+        }
+    };
+    let keys = skydive_all_env_keys();
+    let current = match read_hkcu_env_values(&keys) {
+        Ok(vals) => vals,
+        Err(e) => {
+            log(&format!("Skydive env recovery read failed: {e}"));
+            return;
+        }
+    };
+    let updates = plan_skydive_env_restore(&backup, &current);
+    if !updates.is_empty() {
+        if let Err(e) = apply_hkcu_env_updates(&updates) {
+            log(&format!("Skydive env recovery write failed: {e}"));
+            return;
+        }
+        broadcast_env_change();
+        log(&format!(
+            "Restored {} temporary Skydive env var(s) in HKCU\\Environment",
+            updates.len()
+        ));
+    }
+    if let Err(e) = fs::remove_file(&path) {
+        log(&format!("Skydive env backup remove failed ({}): {e}", path.display()));
+    }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub(super) fn recover_skydive_env(_log: &dyn Fn(&str)) {}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct SkydiveTempEnvGuard<'a> {
+    backup: SkydiveEnvBackup,
+    restored: bool,
+    log: &'a dyn Fn(&str),
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl<'a> SkydiveTempEnvGuard<'a> {
+    fn enter(paid_url: &str, log: &'a dyn Fn(&str)) -> Result<Self, String> {
+        recover_skydive_env(log);
+        if let Some(foreign) = crate::endpoint::foreign_proxy(paid_url) {
+            return Err(format!(
+                "Обнаружен сторонний прокси ({}: {}); временное окружение для Skydive пропущено.",
+                foreign.found_in, foreign.value
+            ));
+        }
+        let keys = skydive_all_env_keys();
+        let current = read_hkcu_env_values(&keys)?;
+        let backup = plan_skydive_temp_env(&current, paid_url, &crate::proxy::all_our_urls())?;
+
+        let path = skydive_env_backup_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let payload =
+            serde_json::to_string(&backup).map_err(|e| format!("serialize env backup: {e}"))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, payload).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+
+        let mut temp_updates = Vec::with_capacity(SKYDIVE_PROXY_ENV_KEYS.len() + 1);
+        for key in SKYDIVE_PROXY_ENV_KEYS {
+            temp_updates.push((key.to_owned(), Some(paid_url.to_owned())));
+        }
+        temp_updates.push((
+            SKYDIVE_NO_PROXY_KEY.to_owned(),
+            Some(SKYDIVE_NO_PROXY_VALUE.to_owned()),
+        ));
+        let mut guard = Self {
+            backup,
+            restored: false,
+            log,
+        };
+        if let Err(e) = apply_hkcu_env_updates(&temp_updates) {
+            guard.restore_now();
+            return Err(e);
+        }
+        broadcast_env_change();
+        Ok(guard)
+    }
+
+    fn restore_now(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+        let keys = skydive_all_env_keys();
+        let current = match read_hkcu_env_values(&keys) {
+            Ok(vals) => vals,
+            Err(e) => {
+                (self.log)(&format!("Skydive env restore read failed: {e}"));
+                return;
+            }
+        };
+        let updates = plan_skydive_env_restore(&self.backup, &current);
+        if !updates.is_empty() {
+            if let Err(e) = apply_hkcu_env_updates(&updates) {
+                (self.log)(&format!("Skydive env restore write failed: {e}"));
+                return;
+            }
+            broadcast_env_change();
+        }
+        let path = skydive_env_backup_path();
+        if let Err(e) = fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                (self.log)(&format!(
+                    "Skydive env backup remove failed ({}): {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl Drop for SkydiveTempEnvGuard<'_> {
+    fn drop(&mut self) {
+        self.restore_now();
+    }
+}
+
 #[derive(Default)]
 pub struct LaunchGuard {
     last_prompt: Option<Instant>,
     prompt_open: Arc<AtomicBool>,
     last_relaunch: Option<Instant>,
+    last_skydive_relaunch: Option<Instant>,
+    skydive_wfp_warned: HashSet<String>,
+    skydive_peb_warned: HashSet<u32>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct CockpitRelaunchSpec {
     exe: PathBuf,
     port: u16,
     extra_args: Vec<String>,
     extra_envs: Vec<(String, String)>,
+    #[serde(default)]
+    skydive_aumid: Option<String>,
 }
 
 fn cockpit_relaunch_spec_path() -> PathBuf {
@@ -1336,6 +1814,35 @@ pub(super) fn launch_cockpit_relaunch() -> Result<(), String> {
     let _ = fs::remove_file(&spec_path);
     let spec: CockpitRelaunchSpec =
         serde_json::from_str(&raw).map_err(|e| format!("invalid relaunch spec: {e}"))?;
+    if let Some(aumid) = spec.skydive_aumid.as_deref() {
+        if !is_skydive_image(&spec.exe) {
+            return Err(format!("Отклонён недопустимый путь Skydive: {}", spec.exe.display()));
+        }
+        let apps = crate::paid::active_apps();
+        let state = super::PolicyState::current()
+            .filter(|s| {
+                apps.contains(&crate::paid::PaidApp::ChatGptDesktop)
+                    && s.covers(&apps)
+                    && s.port == crate::proxy::paid_port()
+                    && s.port == spec.port
+            })
+            .ok_or("Сначала включите защиту PAID для ChatGPT Desktop.")?;
+        super::verify_chatgpt_paid_listener(state.port)?;
+        let verified = state.verified_chatgpt_packages()?;
+        if !image_in_verified_package(&spec.exe, &verified) {
+            return Err(format!(
+                "Отклонён неподтверждённый пакет Skydive: {}",
+                spec.exe.display()
+            ));
+        }
+        let aumid_ok = verified.iter().any(|pkg| {
+            skydive_aumid_for_package(pkg).is_some_and(|want| want.eq_ignore_ascii_case(aumid))
+        });
+        if !aumid_ok {
+            return Err(format!("Отклонён неподтверждённый AUMID Skydive: {aumid}"));
+        }
+        return spawn_skydive_aumid(aumid);
+    }
     if !is_desktop_gui_image(&spec.exe) {
         return Err(format!("Отклонён недопустимый путь ChatGPT: {}", spec.exe.display()));
     }
@@ -1706,7 +2213,7 @@ fn process_cmdline_query(handle: windows_sys::Win32::Foundation::HANDLE) -> Opti
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn process_peb_envs(pid: u32) -> Vec<(String, String)> {
+fn process_peb_envs_for(pid: u32, keys: &[&str]) -> Option<Vec<(String, String)>> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
@@ -1723,7 +2230,7 @@ fn process_peb_envs(pid: u32) -> Vec<(String, String)> {
     }
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
     if handle.is_null() {
-        return Vec::new();
+        return None;
     }
     let envs = (|| -> Option<Vec<(String, String)>> {
         let mut pbi = [0usize; 6];
@@ -1779,11 +2286,244 @@ fn process_peb_envs(pid: u32) -> Vec<(String, String)> {
             }
             offset += CHUNK_BYTES;
         }
-        Some(parse_env_vars_block(&env_wide, &["CODEX_HOME", "NODE_OPTIONS"]))
-    })()
-    .unwrap_or_default();
+        Some(parse_env_vars_block(&env_wide, keys))
+    })();
     unsafe { CloseHandle(handle) };
     envs
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn process_peb_envs(pid: u32) -> Vec<(String, String)> {
+    process_peb_envs_for(pid, &["CODEX_HOME", "NODE_OPTIONS"]).unwrap_or_default()
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn env_block_has_paid_proxy(envs: &[(String, String)], paid_url: &str) -> bool {
+    let want = normalize_proxy_url(paid_url);
+    let matches = |key: &str| {
+        envs.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .is_some_and(|(_, v)| normalize_proxy_url(v) == want)
+    };
+    matches("HTTPS_PROXY") && matches("ALL_PROXY")
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn skydive_has_paid_proxy(
+    pid: u32,
+    snapshot: &[(u32, u32, String)],
+    paid_port: u16,
+) -> Option<bool> {
+    let paid_url = crate::proxy::url_at(paid_port);
+    if let Some(envs) = process_peb_envs_for(pid, &["HTTPS_PROXY", "ALL_PROXY"]) {
+        return Some(env_block_has_paid_proxy(&envs, &paid_url));
+    }
+    for &(child_pid, ppid, ref name) in snapshot {
+        if ppid == pid && name == "codex.exe" {
+            if let Some(envs) = process_peb_envs_for(child_pid, &["HTTPS_PROXY", "ALL_PROXY"]) {
+                return Some(env_block_has_paid_proxy(&envs, &paid_url));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn check_skydive_wfp_udp(guard: &mut LaunchGuard, image: &Path, receipt: &str, log: &dyn Fn(&str)) {
+    let key = super::strip_extended_prefix(image);
+    if guard.skydive_wfp_warned.contains(&key) {
+        return;
+    }
+    match crate::paid_firewall::receipt_allows_udp(receipt, image) {
+        Ok(true) => {}
+        Ok(false) => {
+            guard.skydive_wfp_warned.insert(key);
+            log(&format!(
+                "Skydive WFP UDP permit missing for {}; refresh ChatGPT Desktop PAID protection",
+                image.display()
+            ));
+            if !guard.prompt_open.load(Ordering::Relaxed)
+                && guard
+                    .last_prompt
+                    .is_none_or(|t| t.elapsed() >= GUARD_PROMPT_COOLDOWN)
+            {
+                guard.last_prompt = Some(Instant::now());
+                guard.prompt_open.store(true, Ordering::Relaxed);
+                let open_flag = Arc::clone(&guard.prompt_open);
+                let notice = "Для работы голосового режима и управления экраном Skydive нужно обновить защиту PAID для ChatGPT Desktop в AI Unlocker.".to_owned();
+                std::thread::spawn(move || {
+                    if let Err(e) = show_user_notice(crate::APP_NAME, &notice) {
+                        crate::dns_forwarder::log_proxy(&format!("Skydive WFP notice failed: {e}"));
+                    }
+                    open_flag.store(false, Ordering::Relaxed);
+                });
+            }
+        }
+        Err(e) => {
+            guard.skydive_wfp_warned.insert(key);
+            log(&format!("Skydive WFP UDP check failed ({}): {e}", image.display()));
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn enforce_skydive_guard(
+    guard: &mut LaunchGuard,
+    snapshot: &[(u32, u32, String)],
+    paid_port: u16,
+    log: &dyn Fn(&str),
+) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let mut skydive_procs = Vec::new();
+    for &(pid, _, ref name) in snapshot {
+        if name != "skydive.exe" {
+            continue;
+        }
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            continue;
+        }
+        let image = query_process_image(h);
+        unsafe { CloseHandle(h) };
+        if let Some(image) = image.filter(|p| is_skydive_image(p)) {
+            skydive_procs.push((pid, image));
+        }
+    }
+    if skydive_procs.is_empty() {
+        return;
+    }
+
+    let active = crate::paid::active_apps();
+    if !active.contains(&crate::paid::PaidApp::ChatGptDesktop)
+        || !super::kill_switch_configured(&active)
+    {
+        return;
+    }
+
+    let paid_url = crate::proxy::url_at(paid_port);
+    let mut cached_state: Option<Result<(super::PolicyState, Vec<Package>), String>> = None;
+
+    for (pid, image) in skydive_procs {
+        match skydive_has_paid_proxy(pid, snapshot, paid_port) {
+            Some(true) => {
+                if let Some(state) = super::PolicyState::current()
+                    .filter(|s| s.matches_route(&active) && s.port == paid_port)
+                {
+                    check_skydive_wfp_udp(guard, &image, &state.chatgpt_receipt, log);
+                }
+            }
+            None => {
+                if guard.skydive_peb_warned.insert(pid) {
+                    log(&format!(
+                        "Cannot inspect Skydive PEB env (pid={pid}); skipping relaunch"
+                    ));
+                }
+            }
+            Some(false) => {
+                if !crate::proxy::listener_answers()
+                    || guard
+                        .last_skydive_relaunch
+                        .is_some_and(|t| t.elapsed() < SKYDIVE_RELAUNCH_COOLDOWN)
+                {
+                    continue;
+                }
+                let check = cached_state.get_or_insert_with(|| {
+                    let state = super::PolicyState::current()
+                        .filter(|s| s.matches_route(&active) && s.port == paid_port)
+                        .ok_or_else(|| {
+                            "Состояние защиты PAID не совпадает с выбранными приложениями и портом.".to_owned()
+                        })?;
+                    let packages = state.verified_chatgpt_packages()?;
+                    Ok((state, packages))
+                });
+                let (state, packages) = match check {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        log(&format!("Skydive relaunch skipped (pid={pid}): {e}"));
+                        continue;
+                    }
+                };
+                if !image_in_verified_package(&image, packages) {
+                    log(&format!(
+                        "Skipping Skydive relaunch for unverified image (pid={pid}, exe={})",
+                        image.display()
+                    ));
+                    continue;
+                }
+                let Some(aumid) = skydive_aumid_for_image(&image) else {
+                    log(&format!(
+                        "Cannot resolve Skydive AUMID from manifest ({}); skipping relaunch",
+                        image.display()
+                    ));
+                    continue;
+                };
+                let _env_guard = match SkydiveTempEnvGuard::enter(&paid_url, log) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        guard.last_skydive_relaunch = Some(Instant::now());
+                        log(&format!("Skydive temp env setup failed: {e}"));
+                        continue;
+                    }
+                };
+                terminate_process_tree(pid, snapshot, true);
+                std::thread::sleep(Duration::from_millis(300));
+                let launch_res = if in_service_session() {
+                    spawn_cockpit_relaunch_in_user_session(&CockpitRelaunchSpec {
+                        exe: image.clone(),
+                        port: paid_port,
+                        extra_args: Vec::new(),
+                        extra_envs: Vec::new(),
+                        skydive_aumid: Some(aumid.clone()),
+                    })
+                } else {
+                    spawn_skydive_aumid(&aumid)
+                };
+                if let Err(e) = launch_res {
+                    guard.last_skydive_relaunch = Some(Instant::now());
+                    log(&format!("Failed to relaunch Skydive (old pid={pid}): {e}"));
+                    drop(_env_guard);
+                    continue;
+                }
+
+                let deadline = Instant::now() + SKYDIVE_TEMP_ENV_WAIT;
+                let mut relaunched_pid = None;
+                while Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let Some(fresh) = snapshot_processes() else {
+                        continue;
+                    };
+                    for &(new_pid, _, ref name) in &fresh {
+                        if new_pid == pid || name != "skydive.exe" {
+                            continue;
+                        }
+                        if skydive_has_paid_proxy(new_pid, &fresh, paid_port) == Some(true) {
+                            relaunched_pid = Some(new_pid);
+                            break;
+                        }
+                    }
+                    if relaunched_pid.is_some() {
+                        std::thread::sleep(Duration::from_millis(500));
+                        break;
+                    }
+                }
+                drop(_env_guard);
+                guard.last_skydive_relaunch = Some(Instant::now());
+                match relaunched_pid {
+                    Some(new_pid) => log(&format!(
+                        "Relaunched Skydive (old pid={pid} -> new pid={new_pid}) with temporary PAID proxy env"
+                    )),
+                    None => log(&format!(
+                        "Skydive relaunch triggered (old pid={pid}) but new PAID PID was not confirmed within {}s; HKCU\\Environment restored",
+                        SKYDIVE_TEMP_ENV_WAIT.as_secs()
+                    )),
+                }
+                check_skydive_wfp_udp(guard, &image, &state.chatgpt_receipt, log);
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1903,6 +2643,9 @@ pub(super) fn enforce_launch_guard(guard: &mut LaunchGuard, log: &dyn Fn(&str)) 
     }
 
     if unauthorized.is_empty() {
+        if !authorized_pids.is_empty() {
+            enforce_skydive_guard(guard, &snapshot, paid_port, log);
+        }
         return;
     }
     let active = crate::paid::active_apps();
@@ -1957,6 +2700,7 @@ pub(super) fn enforce_launch_guard(guard: &mut LaunchGuard, log: &dyn Fn(&str)) 
                             port: paid_port,
                             extra_args: relaunch_args,
                             extra_envs: envs,
+                            skydive_aumid: None,
                         })
                     } else {
                         let (alias, aumid) = manifest_launch_target(&image);
@@ -2676,5 +3420,126 @@ try {
             &utf16_bytes,
             "OpenAI.Codex_26.1215.9999.0_x64__2p2nqsd0c76g0"
         ));
+    }
+
+    #[test]
+    fn skydive_image_and_manifest_detection() {
+        assert!(is_skydive_image(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\resources\skydive\Skydive.exe"
+        )));
+        assert!(!is_skydive_image(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"
+        )));
+        assert!(!is_skydive_image(Path::new(
+            r"C:\Temp\skydive\Skydive.exe"
+        )));
+
+        let xml = r##"
+<Applications>
+  <Application Id="App" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication">
+    <uap:VisualElements DisplayName="ChatGPT" />
+  </Application>
+  <Application Id="Skydive" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication" uap10:Parameters="--open-skydive">
+    <uap:VisualElements DisplayName="Skydive" />
+    <Extensions>
+      <uap5:Extension Category="windows.appExecutionAlias" Executable="app/resources/skydive/Skydive.exe" EntryPoint="Windows.FullTrustApplication"><uap5:AppExecutionAlias><uap5:ExecutionAlias Alias="openai-skydive-taskbar.exe" /></uap5:AppExecutionAlias></uap5:Extension>
+    </Extensions>
+  </Application>
+</Applications>"##;
+        assert_eq!(select_skydive_manifest_app(xml).as_deref(), Some("Skydive"));
+        assert_eq!(
+            select_skydive_manifest_app(
+                r#"<Applications><Application Id="App" Executable="app/ChatGPT.exe" /></Applications>"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn skydive_temp_env_plan_and_restore_safety() {
+        let paid_url = "http://127.0.0.1:53130";
+        let our_urls = vec![
+            "http://127.0.0.1:53129".to_owned(),
+            "http://127.0.0.1:53130".to_owned(),
+        ];
+
+        // Clean empty HKCU\Environment succeeds and records all 6 keys.
+        let empty: Vec<(String, Option<String>)> = vec![
+            ("HTTP_PROXY".into(), None),
+            ("HTTPS_PROXY".into(), None),
+            ("ALL_PROXY".into(), None),
+            ("WS_PROXY".into(), None),
+            ("WSS_PROXY".into(), None),
+            ("NO_PROXY".into(), None),
+        ];
+        let backup = plan_skydive_temp_env(&empty, paid_url, &our_urls).unwrap();
+        assert_eq!(backup.proxy_url, paid_url);
+        assert_eq!(backup.prior.len(), 6);
+
+        // JSON roundtrip preserves exact prior values.
+        let json = serde_json::to_string(&backup).unwrap();
+        let decoded: SkydiveEnvBackup = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, backup);
+
+        // Stale own loopback URL and pre-existing NO_PROXY are preserved and allowed.
+        let with_prior = vec![
+            ("HTTP_PROXY".into(), Some("http://127.0.0.1:53129/".into())),
+            ("HTTPS_PROXY".into(), None),
+            ("ALL_PROXY".into(), None),
+            ("WS_PROXY".into(), None),
+            ("WSS_PROXY".into(), None),
+            ("NO_PROXY".into(), Some("corp.local".into())),
+        ];
+        let backup_prior = plan_skydive_temp_env(&with_prior, paid_url, &our_urls).unwrap();
+        assert_eq!(
+            backup_prior.prior.last().unwrap(),
+            &("NO_PROXY".to_owned(), Some("corp.local".to_owned()))
+        );
+
+        // Foreign proxy on HTTPS_PROXY or ALL_PROXY is refused.
+        for bad_key in ["HTTPS_PROXY", "ALL_PROXY"] {
+            let mut foreign = empty.clone();
+            foreign
+                .iter_mut()
+                .find(|(k, _)| k == bad_key)
+                .unwrap()
+                .1 = Some("http://proxy.corp:8080".into());
+            let err = plan_skydive_temp_env(&foreign, paid_url, &our_urls).unwrap_err();
+            assert!(err.contains(bad_key), "{err}");
+        }
+
+        // Restore removes untouched temporary vars, restores prior NO_PROXY,
+        // and refuses to clobber a key the user changed during the window.
+        let live_after = vec![
+            ("HTTP_PROXY".into(), Some("http://127.0.0.1:53130".into())),
+            ("HTTPS_PROXY".into(), Some("http://user-changed:9999".into())),
+            ("ALL_PROXY".into(), Some("http://127.0.0.1:53130".into())),
+            ("WS_PROXY".into(), Some("http://127.0.0.1:53130".into())),
+            ("WSS_PROXY".into(), Some("http://127.0.0.1:53130".into())),
+            ("NO_PROXY".into(), Some(SKYDIVE_NO_PROXY_VALUE.into())),
+        ];
+        let updates = plan_skydive_env_restore(&backup_prior, &live_after);
+        assert!(updates.contains(&("HTTP_PROXY".into(), Some("http://127.0.0.1:53129/".into()))));
+        assert!(!updates.iter().any(|(k, _)| k == "HTTPS_PROXY"));
+        assert!(updates.contains(&("ALL_PROXY".into(), None)));
+        assert!(updates.contains(&("NO_PROXY".into(), Some("corp.local".into()))));
+    }
+
+    #[test]
+    fn cockpit_relaunch_spec_backward_compat_and_skydive_aumid() {
+        let old_json = r#"{"exe":"C:\\Apps\\ChatGPT.exe","port":53130,"extra_args":[],"extra_envs":[]}"#;
+        let old_spec: CockpitRelaunchSpec = serde_json::from_str(old_json).unwrap();
+        assert_eq!(old_spec.skydive_aumid, None);
+
+        let new_spec = CockpitRelaunchSpec {
+            exe: PathBuf::from(r"C:\Apps\skydive\Skydive.exe"),
+            port: 53130,
+            extra_args: vec![],
+            extra_envs: vec![],
+            skydive_aumid: Some("OpenAI.Codex_2p2nqsd0c76g0!Skydive".into()),
+        };
+        let encoded = serde_json::to_string(&new_spec).unwrap();
+        let decoded: CockpitRelaunchSpec = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, new_spec);
     }
 }

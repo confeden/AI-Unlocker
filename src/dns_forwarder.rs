@@ -216,7 +216,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 99 = Allow quotty.exe through PAID loopback proxy strictly for active quota hosts (chatgpt.com, api.anthropic.com on :443).
 /// 100 = Ignore post-client-EOF upstream teardown errors in tls_pump and avoid blaming PAID servers for client/tunnel drops.
 /// 101 = Require consecutive silent closes before benching a route (higher threshold for proven Kind::Group with open tunnels).
-pub const RELAY_VERSION: u32 = 101;
+/// 104 = Add ChatGPT Desktop Skydive support (scoped temporary HKCU proxy env relaunch with crash recovery + narrow Skydive.exe WFP UDP permit).
+pub const RELAY_VERSION: u32 = 104;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
@@ -1525,6 +1526,8 @@ fn spawn_proxy_env_maintainer() {
         // need it most - the ones where 53129 is taken or reserved, where the old
         // value names a port that no longer answers and takes the whole machine's
         // proxy-aware traffic with it (G20, G31).
+        #[cfg(windows)]
+        crate::paid_windows::recover_skydive_env(&|msg| log_proxy(msg));
         match crate::endpoint::remove_legacy_proxy_env(&proxy::proxy_url()) {
             Ok(true) => log_proxy("снята прежняя общесистемная HTTPS_PROXY"),
             Ok(false) => {}

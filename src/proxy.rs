@@ -3840,6 +3840,15 @@ mod tests {
         // Must never participate in classify_paid_image (no child inheritance, no FREE-port redirect).
         assert_eq!(classify_paid_image(&quotty_path, &all_non_browser), None);
 
+        // Skydive.exe under OpenAI.Codex_* package maps to ChatGptDesktop.
+        let skydive_path = PathBuf::from(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\resources\skydive\Skydive.exe",
+        );
+        assert_eq!(
+            classify_paid_image(&skydive_path, &[ChatGptDesktop]),
+            Some(ChatGptDesktop)
+        );
+
         let quotty_only = HashMap::from([(100u32, (quotty_path.clone(), Some(10u32), Some(500u64)))]);
         let lookup = |pid| quotty_only.get(&pid).cloned();
 

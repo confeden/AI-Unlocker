@@ -212,6 +212,8 @@ fn sync_desktop_shortcut(
 
 fn run() {
     log("start");
+    #[cfg(windows)]
+    crate::paid_windows::recover_skydive_env(&log);
     let mut states: HashMap<PathBuf, FileState> = HashMap::new();
     let mut installs = discover();
     let mut cycles: u32 = 0;

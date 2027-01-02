@@ -30,6 +30,10 @@ pub fn enforce_chatgpt_launch_guard(guard: &mut ChatGptLaunchGuard, log: &dyn Fn
     chatgpt_desktop::enforce_launch_guard(guard, log);
 }
 
+pub fn recover_skydive_env(log: &dyn Fn(&str)) {
+    chatgpt_desktop::recover_skydive_env(log);
+}
+
 pub fn is_chatgpt_desktop_image(image: &Path) -> bool {
     chatgpt_desktop::is_image(image)
 }
@@ -1676,6 +1680,7 @@ fn build_running_script(apps: &[PaidApp], ide_exes: &[PathBuf]) -> String {
                 push_name("ChatGPT.exe");
                 push_name("ChatGPT Classic.exe");
                 push_name("codex.exe");
+                push_name("Skydive.exe");
             }
             PaidApp::GeminiDesktop => push_name("Gemini.exe"),
             PaidApp::Chrome => push_name("chrome.exe"),
