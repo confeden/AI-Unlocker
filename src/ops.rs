@@ -40,6 +40,10 @@ use crate::settings::Settings;
 use crate::utils::is_admin;
 use crate::{background, dns, endpoint, patch_binary, proxy, upstream};
 
+/// Passed on elevated relaunch so the new window runs `EnableAll` automatically
+/// right after startup without making the user click a second button.
+pub const ENABLE_ALL_FLAG: &str = "--enable-all";
+
 /// Everything the UI can flip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Cap {
@@ -211,6 +215,10 @@ pub struct Status {
     pub claude_telemetry_offer: bool,
     pub telemetry_disable_vscode: bool,
     pub vscode_telemetry_offer: bool,
+    pub telemetry_disable_antigravity: bool,
+    pub antigravity_telemetry_offer: bool,
+    pub telemetry_disable_gemini: bool,
+    pub gemini_telemetry_offer: bool,
     pub relay_outdated: bool,
     /// Whether the relay task is registered *and* running. The raw fact, kept
     /// beside the `dns` row that already folds it into a verdict: the gate strip
@@ -226,6 +234,7 @@ pub struct Status {
     pub paid_cli_warnings: Vec<(crate::paid::PaidApp, String)>,
     pub paid_restart_needed: Vec<String>,
     pub desktop_wsl_distro: Option<String>,
+    pub foreign_hosts_gate: bool,
     pub macos_app_management_blocked: bool,
     /// Where **our own** service's connections leave. `None` when there was
     /// nothing to read, or no tunnel to read it against.
@@ -307,6 +316,8 @@ pub enum Event {
 pub enum Cmd {
     /// Persist the user's UI theme preference.
     SetTheme(crate::settings::ThemeMode),
+    /// Persist whether Overview's component switches section is expanded.
+    SetOverviewControlsExpanded(bool),
     /// Persist whether PAID gateway connections skip IP_UNICAST_IF pinning.
     SetPaidSystemRoute(bool),
     /// Persist whether Linux PAID apps launch without `bwrap --unshare-net`.
@@ -332,6 +343,26 @@ pub enum Cmd {
     VscodeTelemetrySynced {
         enabled: bool,
         report: crate::telemetry::VscodeSyncReport,
+        explicit: bool,
+    },
+    /// Toggle safe telemetry disabling for Antigravity (Desktop, IDE, CLI, VS Code extension).
+    SetTelemetryDisableAntigravity(bool),
+    /// Dismiss the one-time Overview offer to disable telemetry for a newly installed Antigravity.
+    DismissTelemetryOfferAntigravity,
+    /// Background completion of `telemetry::sync_antigravity_async`.
+    AntigravityTelemetrySynced {
+        enabled: bool,
+        report: crate::telemetry::AntigravitySyncReport,
+        explicit: bool,
+    },
+    /// Toggle safe telemetry disabling for Gemini (Desktop, CLI, Gemini Code Assist extension).
+    SetTelemetryDisableGemini(bool),
+    /// Dismiss the one-time Overview offer to disable telemetry for a newly installed Gemini.
+    DismissTelemetryOfferGemini,
+    /// Background completion of `telemetry::sync_gemini_async`.
+    GeminiTelemetrySynced {
+        enabled: bool,
+        report: crate::telemetry::GeminiSyncReport,
         explicit: bool,
     },
     /// Ask the system again where the client's traffic leaves.
@@ -575,9 +606,20 @@ fn run_worker(
         .last
         .as_ref()
         .is_some_and(|s| vscode_is_installed(&s.paid_apps));
+    let antigravity_installed = ctx
+        .last
+        .as_ref()
+        .is_some_and(|s| antigravity_is_installed(&s.installs, &s.paid_apps));
+    let gemini_installed = ctx
+        .last
+        .as_ref()
+        .is_some_and(|s| gemini_is_installed(&s.paid_apps));
     let settled_claude = settle_telemetry_defaults_for(&mut ctx.settings, claude_installed);
     let settled_vscode = settle_vscode_telemetry_defaults_for(&mut ctx.settings, vscode_installed);
-    if settled_claude || settled_vscode {
+    let settled_antigravity =
+        settle_antigravity_telemetry_defaults_for(&mut ctx.settings, antigravity_installed);
+    let settled_gemini = settle_gemini_telemetry_defaults_for(&mut ctx.settings, gemini_installed);
+    if settled_claude || settled_vscode || settled_antigravity || settled_gemini {
         ctx.settings.save();
         push_status(&mut ctx, Scan::Settings);
     }
@@ -601,9 +643,38 @@ fn run_worker(
             });
         });
     }
+    if ctx.settings.telemetry_disable_antigravity {
+        let back = own.clone();
+        crate::telemetry::sync_antigravity_async(true, move |enabled, report| {
+            let _ = back.send(Cmd::AntigravityTelemetrySynced {
+                enabled,
+                report,
+                explicit: false,
+            });
+        });
+    }
+    if ctx.settings.telemetry_disable_gemini {
+        let back = own.clone();
+        crate::telemetry::sync_gemini_async(true, move |enabled, report| {
+            let _ = back.send(Cmd::GeminiTelemetrySynced {
+                enabled,
+                report,
+                explicit: false,
+            });
+        });
+    }
 
     let housekeeping_changed = startup_housekeeping(&mut ctx, pre_paid_attempted);
     finish_startup_auto_patch(&mut ctx, housekeeping_changed);
+
+    if std::env::args().any(|a| a == ENABLE_ALL_FLAG)
+        && (is_admin() || !cfg!(target_os = "windows"))
+    {
+        ctx.busy(Some("Включаю всё…"));
+        enable_all(&mut ctx);
+        push_status(&mut ctx, Scan::Deep);
+        ctx.busy(None);
+    }
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -611,6 +682,12 @@ fn run_worker(
             Cmd::SetTheme(mode) => {
                 if ctx.settings.theme != mode {
                     ctx.settings.theme = mode;
+                    ctx.settings.save();
+                }
+            }
+            Cmd::SetOverviewControlsExpanded(expanded) => {
+                if ctx.settings.overview_controls_expanded != expanded {
+                    ctx.settings.overview_controls_expanded = expanded;
                     ctx.settings.save();
                 }
             }
@@ -752,6 +829,104 @@ fn run_worker(
                 }
                 for warning in report.warnings {
                     ctx.log(Level::Warn, format!("Телеметрия VS Code: {warning}"));
+                }
+            }
+            Cmd::SetTelemetryDisableAntigravity(on) => {
+                let changed = ctx.settings.telemetry_disable_antigravity != on
+                    || ctx.settings.telemetry_antigravity_init
+                        != crate::settings::TelemetryInit::Settled;
+                if changed {
+                    ctx.settings.telemetry_disable_antigravity = on;
+                    ctx.settings.telemetry_antigravity_init =
+                        crate::settings::TelemetryInit::Settled;
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                    let back = own.clone();
+                    crate::telemetry::sync_antigravity_async(on, move |enabled, report| {
+                        let _ = back.send(Cmd::AntigravityTelemetrySynced {
+                            enabled,
+                            report,
+                            explicit: true,
+                        });
+                    });
+                }
+            }
+            Cmd::DismissTelemetryOfferAntigravity => {
+                if ctx.settings.telemetry_antigravity_init
+                    != crate::settings::TelemetryInit::Settled
+                {
+                    ctx.settings.telemetry_antigravity_init =
+                        crate::settings::TelemetryInit::Settled;
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                }
+            }
+            Cmd::AntigravityTelemetrySynced {
+                enabled,
+                report,
+                explicit,
+            } => {
+                if let Some(summary) = report.summary(enabled) {
+                    ctx.log(Level::Ok, summary);
+                } else if explicit {
+                    ctx.log(
+                        Level::Info,
+                        if enabled {
+                            "Отключение телеметрии Antigravity включено"
+                        } else {
+                            "Отключение телеметрии Antigravity выключено"
+                        },
+                    );
+                }
+                for warning in report.warnings {
+                    ctx.log(Level::Warn, format!("Телеметрия Antigravity: {warning}"));
+                }
+            }
+            Cmd::SetTelemetryDisableGemini(on) => {
+                let changed = ctx.settings.telemetry_disable_gemini != on
+                    || ctx.settings.telemetry_gemini_init
+                        != crate::settings::TelemetryInit::Settled;
+                if changed {
+                    ctx.settings.telemetry_disable_gemini = on;
+                    ctx.settings.telemetry_gemini_init = crate::settings::TelemetryInit::Settled;
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                    let back = own.clone();
+                    crate::telemetry::sync_gemini_async(on, move |enabled, report| {
+                        let _ = back.send(Cmd::GeminiTelemetrySynced {
+                            enabled,
+                            report,
+                            explicit: true,
+                        });
+                    });
+                }
+            }
+            Cmd::DismissTelemetryOfferGemini => {
+                if ctx.settings.telemetry_gemini_init != crate::settings::TelemetryInit::Settled {
+                    ctx.settings.telemetry_gemini_init = crate::settings::TelemetryInit::Settled;
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                }
+            }
+            Cmd::GeminiTelemetrySynced {
+                enabled,
+                report,
+                explicit,
+            } => {
+                if let Some(summary) = report.summary(enabled) {
+                    ctx.log(Level::Ok, summary);
+                } else if explicit {
+                    ctx.log(
+                        Level::Info,
+                        if enabled {
+                            "Отключение телеметрии Gemini включено"
+                        } else {
+                            "Отключение телеметрии Gemini выключено"
+                        },
+                    );
+                }
+                for warning in report.warnings {
+                    ctx.log(Level::Warn, format!("Телеметрия Gemini: {warning}"));
                 }
             }
             // Off the queue, not on it. The measurement drives PowerShell and
@@ -1726,6 +1901,13 @@ impl Status {
         self.telemetry_disable_vscode = s.telemetry_disable_vscode;
         self.vscode_telemetry_offer =
             s.should_offer_vscode_telemetry(vscode_is_installed(&self.paid_apps));
+        self.telemetry_disable_antigravity = s.telemetry_disable_antigravity;
+        self.antigravity_telemetry_offer = s.should_offer_antigravity_telemetry(
+            antigravity_is_installed(&self.installs, &self.paid_apps),
+        );
+        self.telemetry_disable_gemini = s.telemetry_disable_gemini;
+        self.gemini_telemetry_offer =
+            s.should_offer_gemini_telemetry(gemini_is_installed(&self.paid_apps));
         self.dns_rotation = if s.rotate_providers {
             State::On
         } else {
@@ -1769,6 +1951,24 @@ fn vscode_is_installed(paid_apps: &[crate::paid::PaidAppStatus]) -> bool {
         })
 }
 
+fn antigravity_is_installed(
+    installs: &[InstallRow],
+    paid_apps: &[crate::paid::PaidAppStatus],
+) -> bool {
+    crate::telemetry::is_antigravity_present_real()
+        || !installs.is_empty()
+        || paid_apps
+            .iter()
+            .any(|r| r.app.is_antigravity() && r.found)
+}
+
+fn gemini_is_installed(paid_apps: &[crate::paid::PaidAppStatus]) -> bool {
+    crate::telemetry::is_gemini_present_real()
+        || paid_apps
+            .iter()
+            .any(|r| r.app == crate::paid::PaidApp::GeminiDesktop && r.found)
+}
+
 fn settle_telemetry_defaults_for(settings: &mut Settings, claude_installed: bool) -> bool {
     if settings.telemetry_claude_init != crate::settings::TelemetryInit::Unsettled {
         return false;
@@ -1793,6 +1993,37 @@ fn settle_vscode_telemetry_defaults_for(settings: &mut Settings, vscode_installe
     } else {
         settings.telemetry_disable_vscode = false;
         settings.telemetry_vscode_init = crate::settings::TelemetryInit::AbsentAtInit;
+    }
+    true
+}
+
+fn settle_antigravity_telemetry_defaults_for(
+    settings: &mut Settings,
+    antigravity_installed: bool,
+) -> bool {
+    if settings.telemetry_antigravity_init != crate::settings::TelemetryInit::Unsettled {
+        return false;
+    }
+    if antigravity_installed {
+        settings.telemetry_disable_antigravity = true;
+        settings.telemetry_antigravity_init = crate::settings::TelemetryInit::Settled;
+    } else {
+        settings.telemetry_disable_antigravity = false;
+        settings.telemetry_antigravity_init = crate::settings::TelemetryInit::AbsentAtInit;
+    }
+    true
+}
+
+fn settle_gemini_telemetry_defaults_for(settings: &mut Settings, gemini_installed: bool) -> bool {
+    if settings.telemetry_gemini_init != crate::settings::TelemetryInit::Unsettled {
+        return false;
+    }
+    if gemini_installed {
+        settings.telemetry_disable_gemini = true;
+        settings.telemetry_gemini_init = crate::settings::TelemetryInit::Settled;
+    } else {
+        settings.telemetry_disable_gemini = false;
+        settings.telemetry_gemini_init = crate::settings::TelemetryInit::AbsentAtInit;
     }
     true
 }
@@ -1827,6 +2058,7 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         msix,
         paid_restart_needed,
         desktop_wsl_distro,
+        foreign_hosts_gate,
     ) = std::thread::scope(|scope| {
         let installs = scope.spawn(move || collect_installs(settings, deep, patched_seen));
         let watchdog = scope.spawn(move || read_watchdog(admin));
@@ -1843,6 +2075,8 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
                 .collect::<Vec<_>>()
         });
         let desktop_wsl_distro = scope.spawn(crate::paid_windows::antigravity_desktop_wsl_distro);
+        let foreign_hosts_gate =
+            scope.spawn(|| !crate::hosts_pin::foreign_gate_hosts().is_empty());
         (
             installs.join().unwrap_or_default(),
             watchdog.join().unwrap_or(State::Off),
@@ -1854,28 +2088,40 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
             msix.join().unwrap_or_default(),
             paid_restart_needed.join().unwrap_or_default(),
             desktop_wsl_distro.join().unwrap_or(None),
+            foreign_hosts_gate.join().unwrap_or(false),
         )
     });
     #[cfg(not(windows))]
-    let (installs, watchdog, dns_probe, local_proxy, own_proxy, own_proxy_text, relay_outdated) =
-        std::thread::scope(|scope| {
-            let installs = scope.spawn(move || collect_installs(settings, deep, patched_seen));
-            let watchdog = scope.spawn(move || read_watchdog(admin));
-            let dns_probe = scope.spawn(probe_dns);
-            let local_proxy = scope.spawn(move || read_local_proxy(settings));
-            let own_proxy = scope.spawn(read_own_proxy);
-            let own_proxy_text = scope.spawn(move || own_proxy_display(settings));
-            let relay_outdated = scope.spawn(background::relay_is_outdated);
-            (
-                installs.join().unwrap_or_default(),
-                watchdog.join().unwrap_or(State::Off),
-                dns_probe.join().unwrap_or((false, false)),
-                local_proxy.join().unwrap_or(State::Off),
-                own_proxy.join().unwrap_or(State::Off),
-                own_proxy_text.join().unwrap_or_default(),
-                relay_outdated.join().unwrap_or(false),
-            )
-        });
+    let (
+        installs,
+        watchdog,
+        dns_probe,
+        local_proxy,
+        own_proxy,
+        own_proxy_text,
+        relay_outdated,
+        foreign_hosts_gate,
+    ) = std::thread::scope(|scope| {
+        let installs = scope.spawn(move || collect_installs(settings, deep, patched_seen));
+        let watchdog = scope.spawn(move || read_watchdog(admin));
+        let dns_probe = scope.spawn(probe_dns);
+        let local_proxy = scope.spawn(move || read_local_proxy(settings));
+        let own_proxy = scope.spawn(read_own_proxy);
+        let own_proxy_text = scope.spawn(move || own_proxy_display(settings));
+        let relay_outdated = scope.spawn(background::relay_is_outdated);
+        let foreign_hosts_gate =
+            scope.spawn(|| !crate::hosts_pin::foreign_gate_hosts().is_empty());
+        (
+            installs.join().unwrap_or_default(),
+            watchdog.join().unwrap_or(State::Off),
+            dns_probe.join().unwrap_or((false, false)),
+            local_proxy.join().unwrap_or(State::Off),
+            own_proxy.join().unwrap_or(State::Off),
+            own_proxy_text.join().unwrap_or_default(),
+            relay_outdated.join().unwrap_or(false),
+            foreign_hosts_gate.join().unwrap_or(false),
+        )
+    });
     ctx.dns_probe = dns_probe;
 
     let patched: Vec<bool> = installs.iter().filter_map(|i| i.patched).collect();
@@ -1939,6 +2185,10 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         claude_telemetry_offer: false,
         telemetry_disable_vscode: true,
         vscode_telemetry_offer: false,
+        telemetry_disable_antigravity: true,
+        antigravity_telemetry_offer: false,
+        telemetry_disable_gemini: true,
+        gemini_telemetry_offer: false,
         group_proxy: State::Off,
         own_proxy_configured: false,
         group_proxy_configured: false,
@@ -1954,6 +2204,7 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         paid_restart_needed,
         installs,
         desktop_wsl_distro,
+        foreign_hosts_gate,
         macos_app_management_blocked,
     }
     .with_settings_switches(&ctx.settings)
@@ -3996,6 +4247,10 @@ mod tests {
             claude_telemetry_offer: false,
             telemetry_disable_vscode: true,
             vscode_telemetry_offer: false,
+            telemetry_disable_antigravity: true,
+            antigravity_telemetry_offer: false,
+            telemetry_disable_gemini: true,
+            gemini_telemetry_offer: false,
             relay_outdated: false,
             relay_running: false,
             rules: false,
@@ -4004,6 +4259,7 @@ mod tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            foreign_hosts_gate: false,
             macos_app_management_blocked: false,
             relay_egress: None,
         }
@@ -4240,6 +4496,49 @@ mod tests {
         assert!(!settle_vscode_telemetry_defaults_for(&mut s_absent, true));
         assert!(!s_absent.telemetry_disable_vscode);
         assert!(s_absent.should_offer_vscode_telemetry(true));
+    }
+
+    #[test]
+    fn settle_antigravity_and_gemini_telemetry_defaults_enable_only_when_installed() {
+        let mut ag_present = Settings::default();
+        assert!(settle_antigravity_telemetry_defaults_for(&mut ag_present, true));
+        assert!(ag_present.telemetry_disable_antigravity);
+        assert_eq!(
+            ag_present.telemetry_antigravity_init,
+            crate::settings::TelemetryInit::Settled
+        );
+        assert!(!settle_antigravity_telemetry_defaults_for(&mut ag_present, false));
+        assert!(ag_present.telemetry_disable_antigravity);
+
+        let mut ag_absent = Settings::default();
+        assert!(settle_antigravity_telemetry_defaults_for(&mut ag_absent, false));
+        assert!(!ag_absent.telemetry_disable_antigravity);
+        assert_eq!(
+            ag_absent.telemetry_antigravity_init,
+            crate::settings::TelemetryInit::AbsentAtInit
+        );
+        assert!(!settle_antigravity_telemetry_defaults_for(&mut ag_absent, true));
+        assert!(ag_absent.should_offer_antigravity_telemetry(true));
+
+        let mut g_present = Settings::default();
+        assert!(settle_gemini_telemetry_defaults_for(&mut g_present, true));
+        assert!(g_present.telemetry_disable_gemini);
+        assert_eq!(
+            g_present.telemetry_gemini_init,
+            crate::settings::TelemetryInit::Settled
+        );
+        assert!(!settle_gemini_telemetry_defaults_for(&mut g_present, false));
+        assert!(g_present.telemetry_disable_gemini);
+
+        let mut g_absent = Settings::default();
+        assert!(settle_gemini_telemetry_defaults_for(&mut g_absent, false));
+        assert!(!g_absent.telemetry_disable_gemini);
+        assert_eq!(
+            g_absent.telemetry_gemini_init,
+            crate::settings::TelemetryInit::AbsentAtInit
+        );
+        assert!(!settle_gemini_telemetry_defaults_for(&mut g_absent, true));
+        assert!(g_absent.should_offer_gemini_telemetry(true));
     }
 
     #[test]

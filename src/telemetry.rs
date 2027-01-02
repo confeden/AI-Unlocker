@@ -25,6 +25,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const BACKUP_FILE: &str = "claude-telemetry-backup.json";
 const VSCODE_BACKUP_FILE: &str = "vscode-telemetry-backup.json";
+const ANTIGRAVITY_BACKUP_FILE: &str = "antigravity-telemetry-backup.json";
+const GEMINI_BACKUP_FILE: &str = "gemini-telemetry-backup.json";
+const GEMINI_EXT_BACKUP_FILE: &str = "gemini-ext-telemetry-backup.json";
 #[cfg(windows)]
 const DESKTOP_POLICY_SUBKEY: &str = r"SOFTWARE\Policies\Claude";
 #[cfg(windows)]
@@ -35,6 +38,10 @@ const DESKTOP_POLICY_BACKUP_FILE: &str = "claude-desktop-policy-backup.json";
 const VSCODE_POLICY_SUBKEY: &str = r"SOFTWARE\Policies\Microsoft\VSCode";
 #[cfg(windows)]
 const VSCODE_POLICY_BACKUP_FILE: &str = "vscode-policy-backup.json";
+#[cfg(windows)]
+const ANTIGRAVITY_IDE_POLICY_SUBKEY: &str = r"SOFTWARE\Policies\Microsoft\AntigravityIDE";
+#[cfg(windows)]
+const ANTIGRAVITY_IDE_POLICY_BACKUP_FILE: &str = "antigravity-ide-policy-backup.json";
 const WIPE_CHUNK_LEN: usize = 65_536;
 
 const VSCODE_SETTINGS_MANAGED: &[(&str, &str)] = &[
@@ -44,6 +51,23 @@ const VSCODE_SETTINGS_MANAGED: &[(&str, &str)] = &[
 ];
 const VSCODE_ARGV_MANAGED: &[(&str, &str)] = &[("enable-crash-reporter", "false")];
 const VSCODE_CRASHPAD_SUBDIRS: &[&str] = &["reports", "attachments", "pending", "completed"];
+
+const ANTIGRAVITY_IDE_SETTINGS_MANAGED: &[(&str, &str)] = &[
+    ("telemetry.telemetryLevel", "\"off\""),
+    ("telemetry.feedback.enabled", "false"),
+    ("workbench.enableExperiments", "false"),
+    ("antigravity.enableTelemetry", "false"),
+];
+const ANTIGRAVITY_EXT_SETTINGS_MANAGED: &[(&str, &str)] =
+    &[("antigravity.enableTelemetry", "false")];
+const ANTIGRAVITY_ARGV_MANAGED: &[(&str, &str)] = &[("enable-crash-reporter", "false")];
+
+const GEMINI_EXT_SETTINGS_MANAGED: &[(&str, &str)] =
+    &[("geminicodeassist.enableTelemetry", "false")];
+const GEMINI_CLEARCUT_QUEUE_FILES: &[&str] = &[
+    "clearcut_offline_queue.json",
+    "clearcut_offline_queue.json.tmp",
+];
 
 /// Safe Claude Code environment variables that reduce telemetry/error/survey leaks
 /// without breaking Remote Control, GrowthBook flags, Message Threads, or updates.
@@ -301,6 +325,20 @@ pub fn spawn_relay_maintainer() {
                     if let Ok(_guard) = VSCODE_LOCK.lock() {
                         if let Some(paths) = real_vscode_paths() {
                             let _ = maintain_vscode_periodic_at(&paths);
+                        }
+                    }
+                }
+                if crate::settings::telemetry_disable_antigravity() {
+                    if let Ok(_guard) = ANTIGRAVITY_LOCK.lock() {
+                        if let Some(paths) = real_antigravity_paths() {
+                            let _ = maintain_antigravity_periodic_at(&paths);
+                        }
+                    }
+                }
+                if crate::settings::telemetry_disable_gemini() {
+                    if let Ok(_guard) = GEMINI_LOCK.lock() {
+                        if let Some(paths) = real_gemini_paths() {
+                            let _ = maintain_gemini_periodic_at(&paths);
                         }
                     }
                 }
@@ -769,26 +807,33 @@ fn is_file_in_use_error(err: &io::Error) -> bool {
 }
 
 fn wipe_if_exists(path: &Path, report: &mut ClaudeSyncReport) {
-    wipe_if_exists_inner(path, report, false);
+    wipe_path_inner(path, &mut report.wiped_files, &mut report.warnings, false);
 }
 
 fn wipe_if_exists_quiet_busy(path: &Path, report: &mut ClaudeSyncReport) {
-    wipe_if_exists_inner(path, report, true);
+    wipe_path_inner(path, &mut report.wiped_files, &mut report.warnings, true);
 }
 
-fn wipe_if_exists_inner(path: &Path, report: &mut ClaudeSyncReport, quiet_busy: bool) {
+fn wipe_path_quiet_busy(path: &Path, wiped_files: &mut usize, warnings: &mut Vec<String>) {
+    wipe_path_inner(path, wiped_files, warnings, true);
+}
+
+fn wipe_path_inner(
+    path: &Path,
+    wiped_files: &mut usize,
+    warnings: &mut Vec<String>,
+    quiet_busy: bool,
+) {
     match fs::symlink_metadata(path) {
         Ok(_) => match secure_wipe_file(path) {
-            Ok(true) => report.wiped_files += 1,
+            Ok(true) => *wiped_files += 1,
             Ok(false) => {}
             Err(e) if quiet_busy && is_file_in_use_error(&e) => {}
-            Err(e) => report
-                .warnings
-                .push(format!("{}: не удалось затереть ({e})", path.display())),
+            Err(e) => warnings.push(format!("{}: не удалось затереть ({e})", path.display())),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) if quiet_busy && is_file_in_use_error(&e) => {}
-        Err(e) => report.warnings.push(format!("{}: {e}", path.display())),
+        Err(e) => warnings.push(format!("{}: {e}", path.display())),
     }
 }
 
@@ -1562,6 +1607,7 @@ mod desktop_policy {
     pub fn apply_vscode_policy_at(
         subkey: &str,
         backup_path: &Path,
+        product_label: &str,
         enabled: bool,
     ) -> Result<bool, String> {
         const LEVEL_VAL: &str = "TelemetryLevel";
@@ -1594,11 +1640,11 @@ mod desktop_policy {
                 if let Err(code) = res {
                     if code == ERROR_ACCESS_DENIED && backup.hive == "HKLM" {
                         return Err(format!(
-                            "Для снятия политики VS Code {name} из HKLM требуются права администратора"
+                            "Для снятия политики {product_label} {name} из HKLM требуются права администратора"
                         ));
                     }
                     return Err(format!(
-                        "Не удалось восстановить политику VS Code {name} ({}): {}",
+                        "Не удалось восстановить политику {product_label} {name} ({}): {}",
                         backup.hive,
                         io::Error::from_raw_os_error(code as i32)
                     ));
@@ -1642,7 +1688,7 @@ mod desktop_policy {
                     }
                     Err(code) => {
                         return Err(format!(
-                            "Не удалось записать политику VS Code {LEVEL_VAL} ({hive_name}): {}",
+                            "Не удалось записать политику {product_label} {LEVEL_VAL} ({hive_name}): {}",
                             io::Error::from_raw_os_error(code as i32)
                         ));
                     }
@@ -1659,7 +1705,7 @@ mod desktop_policy {
                     }
                     Err(code) => {
                         return Err(format!(
-                            "Не удалось записать политику VS Code {FEEDBACK_VAL} ({hive_name}): {}",
+                            "Не удалось записать политику {product_label} {FEEDBACK_VAL} ({hive_name}): {}",
                             io::Error::from_raw_os_error(code as i32)
                         ));
                     }
@@ -1676,7 +1722,7 @@ mod desktop_policy {
                 Err(code) if code == ERROR_ACCESS_DENIED && hive_name == "HKLM" => {}
                 Err(code) => {
                     return Err(format!(
-                        "Не удалось обновить политику VS Code {LEVEL_VAL} ({hive_name}): {}",
+                        "Не удалось обновить политику {product_label} {LEVEL_VAL} ({hive_name}): {}",
                         io::Error::from_raw_os_error(code as i32)
                     ));
                 }
@@ -1688,7 +1734,7 @@ mod desktop_policy {
                 Err(code) if code == ERROR_ACCESS_DENIED && hive_name == "HKLM" => {}
                 Err(code) => {
                     return Err(format!(
-                        "Не удалось обновить политику VS Code {FEEDBACK_VAL} ({hive_name}): {}",
+                        "Не удалось обновить политику {product_label} {FEEDBACK_VAL} ({hive_name}): {}",
                         io::Error::from_raw_os_error(code as i32)
                     ));
                 }
@@ -2216,7 +2262,8 @@ mod tests {
         let backup = tmp.path().join(VSCODE_POLICY_BACKUP_FILE);
 
         desktop_policy::write_string_hkcu(&subkey, "UpdateMode", "default").unwrap();
-        let changed = desktop_policy::apply_vscode_policy_at(&subkey, &backup, true).unwrap();
+        let changed =
+            desktop_policy::apply_vscode_policy_at(&subkey, &backup, "VS Code", true).unwrap();
         assert!(changed);
         assert_eq!(
             desktop_policy::read_string_hkcu(&subkey, "TelemetryLevel").as_deref(),
@@ -2232,9 +2279,12 @@ mod tests {
         );
         assert!(backup.exists());
 
-        assert!(!desktop_policy::apply_vscode_policy_at(&subkey, &backup, true).unwrap());
+        assert!(
+            !desktop_policy::apply_vscode_policy_at(&subkey, &backup, "VS Code", true).unwrap()
+        );
 
-        let reverted = desktop_policy::apply_vscode_policy_at(&subkey, &backup, false).unwrap();
+        let reverted =
+            desktop_policy::apply_vscode_policy_at(&subkey, &backup, "VS Code", false).unwrap();
         assert!(reverted);
         assert_eq!(
             desktop_policy::read_string_hkcu(&subkey, "TelemetryLevel"),
@@ -2249,6 +2299,335 @@ mod tests {
             Some("default")
         );
         assert!(!backup.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn antigravity_ide_policy_sets_and_restores_cleanly_in_isolated_hkcu_key() {
+        struct RegCleanup(String);
+        impl Drop for RegCleanup {
+            fn drop(&mut self) {
+                desktop_policy::delete_key_hkcu(&self.0);
+            }
+        }
+
+        let tmp = TempDir::new("ag_reg_policy");
+        let subkey = format!(
+            r"SOFTWARE\AI Unlocker\TestAntigravityPolicy_{}_{}",
+            std::process::id(),
+            fresh_hex_id().get(..8).unwrap_or("0")
+        );
+        let _cleanup = RegCleanup(subkey.clone());
+        let backup = tmp.path().join(ANTIGRAVITY_IDE_POLICY_BACKUP_FILE);
+
+        desktop_policy::write_string_hkcu(&subkey, "UpdateMode", "default").unwrap();
+        let changed =
+            desktop_policy::apply_vscode_policy_at(&subkey, &backup, "Antigravity IDE", true)
+                .unwrap();
+        assert!(changed);
+        assert_eq!(
+            desktop_policy::read_string_hkcu(&subkey, "TelemetryLevel").as_deref(),
+            Some("off")
+        );
+        assert_eq!(
+            desktop_policy::read_dword_hkcu(&subkey, "EnableFeedback"),
+            Some(0)
+        );
+        assert_eq!(
+            desktop_policy::read_string_hkcu(&subkey, "UpdateMode").as_deref(),
+            Some("default")
+        );
+        assert!(backup.exists());
+
+        assert!(
+            !desktop_policy::apply_vscode_policy_at(&subkey, &backup, "Antigravity IDE", true)
+                .unwrap()
+        );
+        let reverted =
+            desktop_policy::apply_vscode_policy_at(&subkey, &backup, "Antigravity IDE", false)
+                .unwrap();
+        assert!(reverted);
+        assert_eq!(
+            desktop_policy::read_string_hkcu(&subkey, "TelemetryLevel"),
+            None
+        );
+        assert_eq!(
+            desktop_policy::read_dword_hkcu(&subkey, "EnableFeedback"),
+            None
+        );
+        assert_eq!(
+            desktop_policy::read_string_hkcu(&subkey, "UpdateMode").as_deref(),
+            Some("default")
+        );
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn antigravity_absent_is_skipped() {
+        let tmp = TempDir::new("ag_absent");
+        let paths = AntigravityPaths {
+            ide_user_data_dirs: Vec::new(),
+            ide_dot_dirs: Vec::new(),
+            desktop_user_data_dirs: Vec::new(),
+            crash_dirs: Vec::new(),
+            vscode_ext_settings_paths: Vec::new(),
+            ide_present: false,
+            install_present: false,
+            backup_path: tmp.path().join(ANTIGRAVITY_BACKUP_FILE),
+            #[cfg(windows)]
+            policy_subkey: None,
+            #[cfg(windows)]
+            policy_backup_path: None,
+        };
+        let report = apply_antigravity_at(&paths, true);
+        assert!(!report.present);
+        assert!(!report.has_changes());
+    }
+
+    #[test]
+    fn antigravity_jsonc_and_crashes_apply_and_restore_cleanly() {
+        let tmp = TempDir::new("ag_jsonc");
+        let ide_dir = tmp.path().join("Antigravity IDE");
+        let ide_user = ide_dir.join("User");
+        let ide_dot = tmp.path().join(".antigravity-ide");
+        let desktop_dir = tmp.path().join("Antigravity");
+        let vs_settings = tmp.path().join("Code/User/settings.json");
+        let crash_dir = tmp.path().join(".gemini/antigravity/crashes");
+        fs::create_dir_all(&ide_user).unwrap();
+        fs::create_dir_all(&ide_dot).unwrap();
+        fs::create_dir_all(ide_dir.join("Crashpad/reports")).unwrap();
+        fs::create_dir_all(desktop_dir.join("Crashpad/pending")).unwrap();
+        fs::create_dir_all(vs_settings.parent().unwrap()).unwrap();
+        fs::create_dir_all(&crash_dir).unwrap();
+
+        let ide_settings = ide_user.join("settings.json");
+        let ide_argv = ide_dot.join("argv.json");
+        fs::write(
+            &ide_settings,
+            "\u{feff}{\n  // IDE comment\n  \"editor.tabSize\": 2,\n  \"antigravity.enableTelemetry\": true\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            &ide_argv,
+            "{\n  // Argv comment\n  \"enable-crash-reporter\": true,\n  \"crash-reporter-id\": \"keep-ag-id\",\n  \"locale\": \"ru\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            &vs_settings,
+            "{\n  \"telemetry.telemetryLevel\": \"off\",\n  \"editor.fontSize\": 13\n}\n",
+        )
+        .unwrap();
+        let dmp1 = ide_dir.join("Crashpad/reports/a.dmp");
+        let meta1 = ide_dir.join("Crashpad/metadata");
+        let sdat1 = ide_dir.join("Crashpad/settings.dat");
+        let dmp2 = desktop_dir.join("Crashpad/pending/b.dmp");
+        let clog = crash_dir.join("crash_1.log");
+        fs::write(&dmp1, b"dmp1").unwrap();
+        fs::write(&meta1, b"meta1").unwrap();
+        fs::write(&sdat1, b"sdat1").unwrap();
+        fs::write(&dmp2, b"dmp2").unwrap();
+        fs::write(&clog, b"crash").unwrap();
+
+        let paths = AntigravityPaths {
+            ide_user_data_dirs: vec![ide_dir.clone()],
+            ide_dot_dirs: vec![ide_dot.clone()],
+            desktop_user_data_dirs: vec![desktop_dir.clone()],
+            crash_dirs: vec![crash_dir.clone()],
+            vscode_ext_settings_paths: vec![vs_settings.clone()],
+            ide_present: true,
+            install_present: true,
+            backup_path: tmp.path().join(ANTIGRAVITY_BACKUP_FILE),
+            #[cfg(windows)]
+            policy_subkey: None,
+            #[cfg(windows)]
+            policy_backup_path: None,
+        };
+
+        let on = apply_antigravity_at(&paths, true);
+        assert!(on.warnings.is_empty(), "{:?}", on.warnings);
+        assert!(on.settings_changed);
+        assert!(on.argv_changed);
+        assert_eq!(on.wiped_files, 3);
+        assert!(!dmp1.exists());
+        assert!(!dmp2.exists());
+        assert!(!clog.exists());
+        assert!(meta1.exists());
+        assert!(sdat1.exists());
+        assert!(!is_dir_write_locked(&crash_dir));
+
+        let s_after = fs::read_to_string(&ide_settings).unwrap();
+        assert!(s_after.starts_with('\u{feff}'));
+        assert!(s_after.contains("// IDE comment"));
+        assert!(s_after.contains("\"antigravity.enableTelemetry\": false"));
+        assert!(s_after.contains("\"telemetry.telemetryLevel\": \"off\""));
+        let vs_after = fs::read_to_string(&vs_settings).unwrap();
+        assert!(vs_after.contains("\"antigravity.enableTelemetry\": false"));
+        assert!(vs_after.contains("\"telemetry.telemetryLevel\": \"off\""));
+        let a_after = fs::read_to_string(&ide_argv).unwrap();
+        assert!(a_after.contains("\"enable-crash-reporter\": false"));
+        assert!(a_after.contains("\"crash-reporter-id\": \"keep-ag-id\""));
+
+        // Idempotent.
+        let again = apply_antigravity_at(&paths, true);
+        assert!(!again.settings_changed);
+        assert!(!again.argv_changed);
+
+        // Restore brings back exact prior values without disturbing sibling keys.
+        let off = apply_antigravity_at(&paths, false);
+        assert!(off.warnings.is_empty(), "{:?}", off.warnings);
+        assert!(off.settings_changed);
+        assert!(off.argv_changed);
+        let s_restored = fs::read_to_string(&ide_settings).unwrap();
+        assert!(s_restored.contains("\"antigravity.enableTelemetry\": true"));
+        assert!(!s_restored.contains("telemetry.telemetryLevel"));
+        let vs_restored = fs::read_to_string(&vs_settings).unwrap();
+        assert!(!vs_restored.contains("antigravity.enableTelemetry"));
+        assert!(vs_restored.contains("\"telemetry.telemetryLevel\": \"off\""));
+        let a_restored = fs::read_to_string(&ide_argv).unwrap();
+        assert!(a_restored.contains("\"enable-crash-reporter\": true"));
+        assert!(a_restored.contains("\"crash-reporter-id\": \"keep-ag-id\""));
+        assert!(!paths.backup_path.exists());
+    }
+
+    #[test]
+    fn gemini_cli_not_detected_from_antigravity_gemini_dir_alone() {
+        let tmp = TempDir::new("gemini_cli_detect");
+        let gemini_dir = tmp.path().join(".gemini");
+        fs::create_dir_all(gemini_dir.join("antigravity")).unwrap();
+        assert!(detect_gemini_cli_settings_path(&gemini_dir, false).is_none());
+
+        fs::write(gemini_dir.join("settings.json"), "{}").unwrap();
+        assert_eq!(
+            detect_gemini_cli_settings_path(&gemini_dir, false),
+            Some(gemini_dir.join("settings.json"))
+        );
+    }
+
+    #[test]
+    fn gemini_desktop_cli_ext_and_queues_apply_and_restore_cleanly() {
+        let tmp = TempDir::new("gemini_all");
+        let desktop_dir = tmp.path().join("Roaming/Gemini");
+        let crashpad_dir = tmp.path().join("Local/Google/Gemini/Crashpad");
+        let cli_settings = tmp.path().join(".gemini/settings.json");
+        let install_id = tmp.path().join(".gemini/installation_id");
+        let ext_settings = tmp.path().join("Code/User/settings.json");
+        fs::create_dir_all(&desktop_dir).unwrap();
+        fs::create_dir_all(crashpad_dir.join("reports")).unwrap();
+        fs::create_dir_all(cli_settings.parent().unwrap()).unwrap();
+        fs::create_dir_all(ext_settings.parent().unwrap()).unwrap();
+
+        let desktop_settings = desktop_dir.join("settings.json");
+        fs::write(
+            &desktop_settings,
+            serde_json::to_string_pretty(&json!({
+                "shortcut": "Alt+Shift+G",
+                "localDeviceId": "keep-device-id",
+                "diagnosticConsent": true,
+                "hasSeenCrashReportingNotice": false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &cli_settings,
+            serde_json::to_string_pretty(&json!({
+                "project": "my-proj",
+                "security": { "auth": { "selectedType": "oauth-personal" } },
+                "mcpServers": {},
+                "privacy": { "otherFlag": 1 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(&install_id, "keep-install-uuid").unwrap();
+        fs::write(
+            &ext_settings,
+            "{\n  \"telemetry.telemetryLevel\": \"off\",\n  \"antigravity.enableTelemetry\": false,\n  \"geminicodeassist.enableTelemetry\": true\n}\n",
+        )
+        .unwrap();
+        let queue_file = desktop_dir.join("clearcut_offline_queue.json");
+        let queue_tmp = desktop_dir.join("clearcut_offline_queue.json.tmp");
+        let dmp = crashpad_dir.join("reports/g.dmp");
+        let meta = crashpad_dir.join("metadata");
+        let sdat = crashpad_dir.join("settings.dat");
+        fs::write(&queue_file, b"[]").unwrap();
+        fs::write(&queue_tmp, b"[]").unwrap();
+        fs::write(&dmp, b"dmp").unwrap();
+        fs::write(&meta, b"meta").unwrap();
+        fs::write(&sdat, b"sdat").unwrap();
+
+        let paths = GeminiPaths {
+            desktop_user_data_dirs: vec![desktop_dir.clone()],
+            desktop_crashpad_dirs: vec![crashpad_dir.clone()],
+            desktop_exe_present: true,
+            cli_settings_path: Some(cli_settings.clone()),
+            ext_settings_paths: vec![ext_settings.clone()],
+            backup_path: tmp.path().join(GEMINI_BACKUP_FILE),
+            ext_backup_path: tmp.path().join(GEMINI_EXT_BACKUP_FILE),
+        };
+
+        let on = apply_gemini_at(&paths, true);
+        assert!(on.warnings.is_empty(), "{:?}", on.warnings);
+        assert!(on.desktop_settings_changed);
+        assert!(on.cli_settings_changed);
+        assert!(on.ext_settings_changed);
+        assert_eq!(on.wiped_files, 3);
+        assert!(!queue_file.exists());
+        assert!(!queue_tmp.exists());
+        assert!(!dmp.exists());
+        assert!(meta.exists());
+        assert!(sdat.exists());
+        assert_eq!(fs::read_to_string(&install_id).unwrap(), "keep-install-uuid");
+
+        let d_after: Value =
+            serde_json::from_str(&fs::read_to_string(&desktop_settings).unwrap()).unwrap();
+        assert_eq!(d_after["diagnosticConsent"], false);
+        assert_eq!(d_after["hasSeenCrashReportingNotice"], true);
+        assert_eq!(d_after["shortcut"], "Alt+Shift+G");
+        assert_eq!(d_after["localDeviceId"], "keep-device-id");
+
+        let c_after: Value =
+            serde_json::from_str(&fs::read_to_string(&cli_settings).unwrap()).unwrap();
+        assert_eq!(c_after["privacy"]["usageStatisticsEnabled"], false);
+        assert_eq!(c_after["privacy"]["otherFlag"], 1);
+        assert_eq!(c_after["telemetry"]["enabled"], false);
+        assert_eq!(c_after["telemetry"]["logPrompts"], false);
+        assert_eq!(c_after["security"]["auth"]["selectedType"], "oauth-personal");
+
+        let e_after = fs::read_to_string(&ext_settings).unwrap();
+        assert!(e_after.contains("\"geminicodeassist.enableTelemetry\": false"));
+
+        // Idempotent.
+        let again = apply_gemini_at(&paths, true);
+        assert!(!again.desktop_settings_changed);
+        assert!(!again.cli_settings_changed);
+        assert!(!again.ext_settings_changed);
+
+        // Restore exact prior values and clean created `telemetry` parent object.
+        let off = apply_gemini_at(&paths, false);
+        assert!(off.warnings.is_empty(), "{:?}", off.warnings);
+        assert!(off.desktop_settings_changed);
+        assert!(off.cli_settings_changed);
+        assert!(off.ext_settings_changed);
+
+        let d_restored: Value =
+            serde_json::from_str(&fs::read_to_string(&desktop_settings).unwrap()).unwrap();
+        assert_eq!(d_restored["diagnosticConsent"], true);
+        assert_eq!(d_restored["hasSeenCrashReportingNotice"], false);
+        assert_eq!(d_restored["localDeviceId"], "keep-device-id");
+
+        let c_restored: Value =
+            serde_json::from_str(&fs::read_to_string(&cli_settings).unwrap()).unwrap();
+        assert!(c_restored["privacy"].get("usageStatisticsEnabled").is_none());
+        assert_eq!(c_restored["privacy"]["otherFlag"], 1);
+        assert!(c_restored.get("telemetry").is_none());
+
+        let e_restored = fs::read_to_string(&ext_settings).unwrap();
+        assert!(e_restored.contains("\"geminicodeassist.enableTelemetry\": true"));
+        assert!(e_restored.contains("\"telemetry.telemetryLevel\": \"off\""));
+        assert!(e_restored.contains("\"antigravity.enableTelemetry\": false"));
+        assert!(!paths.backup_path.exists());
+        assert!(!paths.ext_backup_path.exists());
     }
 }
 
@@ -2505,7 +2884,7 @@ fn sync_vscode_policy(paths: &VscodePaths, enabled: bool, report: &mut VscodeSyn
     else {
         return;
     };
-    match desktop_policy::apply_vscode_policy_at(subkey, backup_path, enabled) {
+    match desktop_policy::apply_vscode_policy_at(subkey, backup_path, "VS Code", enabled) {
         Ok(changed) => {
             if changed {
                 report.policy_changed = true;
@@ -2515,13 +2894,14 @@ fn sync_vscode_policy(paths: &VscodePaths, enabled: bool, report: &mut VscodeSyn
     }
 }
 
-fn load_vscode_backup(
+fn load_jsonc_backup(
     path: &Path,
+    label: &str,
 ) -> Result<Option<BTreeMap<String, BTreeMap<String, Option<Value>>>>, String> {
     match fs::read_to_string(path) {
         Ok(text) => {
             let map = serde_json::from_str(strip_bom(&text))
-                .map_err(|e| format!("{}: ошибка чтения бэкапа VS Code ({e})", path.display()))?;
+                .map_err(|e| format!("{}: ошибка чтения бэкапа {label} ({e})", path.display()))?;
             Ok(Some(map))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -2529,7 +2909,7 @@ fn load_vscode_backup(
     }
 }
 
-fn save_vscode_backup(
+fn save_jsonc_backup(
     path: &Path,
     map: &BTreeMap<String, BTreeMap<String, Option<Value>>>,
 ) -> Result<(), String> {
@@ -3061,7 +3441,7 @@ fn sync_vscode_jsonc_files(
     enabled: bool,
     report: &mut VscodeSyncReport,
 ) {
-    let mut backup = match load_vscode_backup(&paths.backup_path) {
+    let mut backup = match load_jsonc_backup(&paths.backup_path, "VS Code") {
         Ok(Some(m)) => m,
         Ok(None) => BTreeMap::new(),
         Err(err) => {
@@ -3111,7 +3491,7 @@ fn sync_vscode_jsonc_files(
 
     if enabled {
         if backup_dirty && !backup.is_empty() {
-            if let Err(err) = save_vscode_backup(&paths.backup_path, &backup) {
+            if let Err(err) = save_jsonc_backup(&paths.backup_path, &backup) {
                 report.warnings.push(err);
             }
         }
@@ -3124,31 +3504,1270 @@ fn sync_vscode_jsonc_files(
             }
         }
     } else if backup_dirty {
-        if let Err(err) = save_vscode_backup(&paths.backup_path, &backup) {
+        if let Err(err) = save_jsonc_backup(&paths.backup_path, &backup) {
             report.warnings.push(err);
+        }
+    }
+}
+
+fn wipe_crashpad_queues_in(crashpad_dir: &Path, wiped_files: &mut usize, warnings: &mut Vec<String>) {
+    if !crashpad_dir.is_dir()
+        || fs::symlink_metadata(crashpad_dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    {
+        return;
+    }
+    for sub in VSCODE_CRASHPAD_SUBDIRS {
+        let target = crashpad_dir.join(sub);
+        if target.is_dir()
+            && !fs::symlink_metadata(&target)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            *wiped_files += secure_wipe_dir_contents(&target, warnings, true);
         }
     }
 }
 
 fn wipe_vscode_crashpad(paths: &VscodePaths, report: &mut VscodeSyncReport) {
     for dir in &paths.user_data_dirs {
-        let crashpad_dir = dir.join("Crashpad");
-        if crashpad_dir.is_dir()
-            && !fs::symlink_metadata(&crashpad_dir)
+        wipe_crashpad_queues_in(&dir.join("Crashpad"), &mut report.wiped_files, &mut report.warnings);
+    }
+}
+
+fn config_base_dir() -> Option<PathBuf> {
+    let home = home_dir()?;
+    #[cfg(windows)]
+    {
+        let _ = home;
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(home.join("Library/Application Support"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Some(
+            std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config")),
+        )
+    }
+}
+
+fn has_extension_with_prefix(dot_dir: &Path, prefix: &str) -> bool {
+    let ext_dir = dot_dir.join("extensions");
+    let Ok(entries) = fs::read_dir(ext_dir) else {
+        return false;
+    };
+    let needle = prefix.to_ascii_lowercase();
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        name.starts_with(&needle) && entry.file_type().is_ok_and(|ft| ft.is_dir())
+    })
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !list.iter().any(|p| p == &candidate) {
+        list.push(candidate);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity (Desktop, IDE, CLI, VS Code extension)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AntigravitySyncReport {
+    pub present: bool,
+    pub settings_changed: bool,
+    pub argv_changed: bool,
+    pub policy_changed: bool,
+    pub wiped_files: usize,
+    pub warnings: Vec<String>,
+}
+
+impl AntigravitySyncReport {
+    pub fn has_changes(&self) -> bool {
+        self.settings_changed || self.argv_changed || self.policy_changed || self.wiped_files > 0
+    }
+
+    pub fn summary(&self, enabled: bool) -> Option<String> {
+        if !self.has_changes() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if self.settings_changed {
+            parts.push(if enabled {
+                "обновлён settings.json"
+            } else {
+                "восстановлен settings.json"
+            }
+            .to_string());
+        }
+        if self.argv_changed {
+            parts.push(if enabled {
+                "обновлён argv.json"
+            } else {
+                "восстановлен argv.json"
+            }
+            .to_string());
+        }
+        if self.policy_changed {
+            parts.push(if enabled {
+                "обновлена политика Antigravity IDE"
+            } else {
+                "восстановлена политика Antigravity IDE"
+            }
+            .to_string());
+        }
+        if self.wiped_files > 0 {
+            parts.push(format!("затёрто файлов краш-отчётов: {}", self.wiped_files));
+        }
+        let prefix = if enabled {
+            "Отключение телеметрии Antigravity применено"
+        } else {
+            "Отключение телеметрии Antigravity снято"
+        };
+        Some(format!("{prefix}: {}", parts.join(", ")))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AntigravityPaths {
+    ide_user_data_dirs: Vec<PathBuf>,
+    ide_dot_dirs: Vec<PathBuf>,
+    desktop_user_data_dirs: Vec<PathBuf>,
+    crash_dirs: Vec<PathBuf>,
+    vscode_ext_settings_paths: Vec<PathBuf>,
+    ide_present: bool,
+    install_present: bool,
+    backup_path: PathBuf,
+    #[cfg(windows)]
+    policy_subkey: Option<String>,
+    #[cfg(windows)]
+    policy_backup_path: Option<PathBuf>,
+}
+
+static ANTIGRAVITY_TARGET: AtomicBool = AtomicBool::new(false);
+static ANTIGRAVITY_GEN: AtomicU64 = AtomicU64::new(0);
+static ANTIGRAVITY_LOCK: Mutex<()> = Mutex::new(());
+
+fn antigravity_ide_binary_present() -> bool {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let base = PathBuf::from(local);
+            if base
+                .join(r"Programs\Antigravity IDE\Antigravity IDE.exe")
+                .is_file()
+            {
+                return true;
+            }
+        }
+        if PathBuf::from(r"C:\Program Files\Antigravity IDE\Antigravity IDE.exe").is_file() {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/Applications/Antigravity IDE.app").is_dir() {
+            return true;
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if Path::new("/opt/Antigravity IDE").is_dir()
+            || Path::new("/usr/share/antigravity-ide").is_dir()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn antigravity_install_present(home: &Path) -> bool {
+    if antigravity_ide_binary_present() {
+        return true;
+    }
+    for sub in ["antigravity", "antigravity-ide", "antigravity-cli"] {
+        if home.join(".gemini").join(sub).is_dir() {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let base = PathBuf::from(local);
+            if base.join(r"Programs\Antigravity\Antigravity.exe").is_file()
+                || base.join(r"agy\bin\agy.exe").is_file()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn real_antigravity_paths() -> Option<AntigravityPaths> {
+    let home = home_dir()?;
+    let backup_dir = crate::dns_forwarder::log_dir();
+    if backup_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let backup_path = backup_dir.join(ANTIGRAVITY_BACKUP_FILE);
+    let existing_backup = load_jsonc_backup(&backup_path, "Antigravity")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    let mut ide_user_data_dirs = Vec::new();
+    let mut desktop_user_data_dirs = Vec::new();
+    let mut vscode_ext_settings_paths = Vec::new();
+
+    if let Some(base) = config_base_dir() {
+        let ide_dir = base.join("Antigravity IDE");
+        if ide_dir.is_dir() {
+            ide_user_data_dirs.push(ide_dir);
+        }
+        let desktop_dir = base.join("Antigravity");
+        if desktop_dir.is_dir() {
+            desktop_user_data_dirs.push(desktop_dir);
+        }
+        for (data_name, dot_name) in [("Code", ".vscode"), ("Code - Insiders", ".vscode-insiders")] {
+            let settings_path = base.join(data_name).join("User").join("settings.json");
+            let dot_dir = home.join(dot_name);
+            let key = settings_path.to_string_lossy().to_string();
+            if has_extension_with_prefix(&dot_dir, "google.google-antigravity-")
+                || existing_backup.contains_key(&key)
+            {
+                push_unique_path(&mut vscode_ext_settings_paths, settings_path);
+            }
+        }
+    }
+
+    let mut ide_dot_dirs = Vec::new();
+    for name in [".antigravity-ide", ".antigravity"] {
+        let candidate = home.join(name);
+        if candidate.is_dir() {
+            ide_dot_dirs.push(candidate);
+        }
+    }
+
+    let mut crash_dirs = Vec::new();
+    for sub in ["antigravity", "antigravity-ide", "antigravity-cli"] {
+        let candidate = home.join(".gemini").join(sub).join("crashes");
+        if candidate.is_dir() {
+            crash_dirs.push(candidate);
+        }
+    }
+
+    let ide_present = !ide_user_data_dirs.is_empty()
+        || !ide_dot_dirs.is_empty()
+        || antigravity_ide_binary_present();
+    let install_present = ide_present
+        || !desktop_user_data_dirs.is_empty()
+        || !crash_dirs.is_empty()
+        || !vscode_ext_settings_paths.is_empty()
+        || antigravity_install_present(&home);
+
+    Some(AntigravityPaths {
+        ide_user_data_dirs,
+        ide_dot_dirs,
+        desktop_user_data_dirs,
+        crash_dirs,
+        vscode_ext_settings_paths,
+        ide_present,
+        install_present,
+        backup_path,
+        #[cfg(windows)]
+        policy_subkey: Some(ANTIGRAVITY_IDE_POLICY_SUBKEY.to_string()),
+        #[cfg(windows)]
+        policy_backup_path: Some(backup_dir.join(ANTIGRAVITY_IDE_POLICY_BACKUP_FILE)),
+    })
+}
+
+fn is_antigravity_present(paths: &AntigravityPaths) -> bool {
+    paths.install_present
+        || !paths.ide_user_data_dirs.is_empty()
+        || !paths.ide_dot_dirs.is_empty()
+        || !paths.desktop_user_data_dirs.is_empty()
+        || !paths.crash_dirs.is_empty()
+        || !paths.vscode_ext_settings_paths.is_empty()
+}
+
+pub fn is_antigravity_present_real() -> bool {
+    real_antigravity_paths().is_some_and(|paths| is_antigravity_present(&paths))
+}
+
+pub fn sync_antigravity_async(
+    enabled: bool,
+    on_done: impl FnOnce(bool, AntigravitySyncReport) + Send + 'static,
+) {
+    ANTIGRAVITY_TARGET.store(enabled, Ordering::SeqCst);
+    let my_gen = ANTIGRAVITY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = std::thread::Builder::new()
+        .name("antigravity-telemetry".to_string())
+        .spawn(move || {
+            let _guard = ANTIGRAVITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if ANTIGRAVITY_GEN.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            let desired = ANTIGRAVITY_TARGET.load(Ordering::SeqCst);
+            let report = apply_antigravity_real(desired);
+            on_done(desired, report);
+        });
+}
+
+pub fn revert_antigravity() -> Result<(), String> {
+    let _guard = ANTIGRAVITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ANTIGRAVITY_TARGET.store(false, Ordering::SeqCst);
+    ANTIGRAVITY_GEN.fetch_add(1, Ordering::SeqCst);
+    let report = apply_antigravity_real(false);
+    if report.warnings.is_empty() {
+        Ok(())
+    } else {
+        Err(report.warnings.join("; "))
+    }
+}
+
+fn apply_antigravity_real(enabled: bool) -> AntigravitySyncReport {
+    let Some(paths) = real_antigravity_paths() else {
+        return AntigravitySyncReport::default();
+    };
+    apply_antigravity_at(&paths, enabled)
+}
+
+fn maintain_antigravity_periodic_at(paths: &AntigravityPaths) -> AntigravitySyncReport {
+    let mut report = AntigravitySyncReport::default();
+    let present = is_antigravity_present(paths);
+    report.present = present;
+    if !present {
+        return report;
+    }
+    wipe_antigravity_crashes(paths, &mut report);
+    report
+}
+
+fn apply_antigravity_at(paths: &AntigravityPaths, enabled: bool) -> AntigravitySyncReport {
+    let mut report = AntigravitySyncReport::default();
+    let present = is_antigravity_present(paths);
+    report.present = present;
+
+    if !enabled {
+        #[cfg(windows)]
+        let has_policy_backup = paths
+            .policy_backup_path
+            .as_ref()
+            .is_some_and(|p| p.exists());
+        #[cfg(not(windows))]
+        let has_policy_backup = false;
+        if !present && !paths.backup_path.exists() && !has_policy_backup {
+            return report;
+        }
+        sync_antigravity_jsonc_files(paths, false, &mut report);
+        #[cfg(windows)]
+        sync_antigravity_policy(paths, false, &mut report);
+        return report;
+    }
+
+    if !present {
+        return report;
+    }
+
+    sync_antigravity_jsonc_files(paths, true, &mut report);
+    #[cfg(windows)]
+    if paths.ide_present {
+        sync_antigravity_policy(paths, true, &mut report);
+    }
+    wipe_antigravity_crashes(paths, &mut report);
+    report
+}
+
+#[cfg(windows)]
+fn sync_antigravity_policy(
+    paths: &AntigravityPaths,
+    enabled: bool,
+    report: &mut AntigravitySyncReport,
+) {
+    let (Some(subkey), Some(backup_path)) = (&paths.policy_subkey, &paths.policy_backup_path)
+    else {
+        return;
+    };
+    match desktop_policy::apply_vscode_policy_at(subkey, backup_path, "Antigravity IDE", enabled) {
+        Ok(changed) => {
+            if changed {
+                report.policy_changed = true;
+            }
+        }
+        Err(err) => report.warnings.push(err),
+    }
+}
+
+fn sync_antigravity_jsonc_files(
+    paths: &AntigravityPaths,
+    enabled: bool,
+    report: &mut AntigravitySyncReport,
+) {
+    let mut backup = match load_jsonc_backup(&paths.backup_path, "Antigravity") {
+        Ok(Some(m)) => m,
+        Ok(None) => BTreeMap::new(),
+        Err(err) => {
+            report.warnings.push(err);
+            return;
+        }
+    };
+    let mut backup_dirty = false;
+    let had_backup_file = paths.backup_path.exists();
+
+    for dir in &paths.ide_user_data_dirs {
+        let settings_path = dir.join("User").join("settings.json");
+        let key = settings_path.to_string_lossy().to_string();
+        if !enabled && !settings_path.exists() && !backup.contains_key(&key) {
+            continue;
+        }
+        match apply_jsonc_managed_keys(
+            &settings_path,
+            ANTIGRAVITY_IDE_SETTINGS_MANAGED,
+            &mut backup,
+            enabled,
+        ) {
+            Ok((changed, dirty)) => {
+                if changed {
+                    report.settings_changed = true;
+                }
+                backup_dirty |= dirty;
+            }
+            Err(err) => report.warnings.push(err),
+        }
+    }
+
+    for dir in &paths.ide_dot_dirs {
+        let argv_path = dir.join("argv.json");
+        let key = argv_path.to_string_lossy().to_string();
+        if !argv_path.exists() && !backup.contains_key(&key) {
+            continue;
+        }
+        match apply_jsonc_managed_keys(&argv_path, ANTIGRAVITY_ARGV_MANAGED, &mut backup, enabled) {
+            Ok((changed, dirty)) => {
+                if changed {
+                    report.argv_changed = true;
+                }
+                backup_dirty |= dirty;
+            }
+            Err(err) => report.warnings.push(err),
+        }
+    }
+
+    let mut ext_paths = paths.vscode_ext_settings_paths.clone();
+    if !enabled {
+        // Ensure any previously managed VS Code extension settings file is restored even if uninstalled.
+        for key in backup.keys() {
+            let p = PathBuf::from(key);
+            let is_ide_settings = paths
+                .ide_user_data_dirs
+                .iter()
+                .any(|d| d.join("User").join("settings.json") == p);
+            let is_argv = paths.ide_dot_dirs.iter().any(|d| d.join("argv.json") == p);
+            if !is_ide_settings && !is_argv {
+                push_unique_path(&mut ext_paths, p);
+            }
+        }
+    }
+    for settings_path in &ext_paths {
+        let key = settings_path.to_string_lossy().to_string();
+        if !enabled && !settings_path.exists() && !backup.contains_key(&key) {
+            continue;
+        }
+        match apply_jsonc_managed_keys(
+            settings_path,
+            ANTIGRAVITY_EXT_SETTINGS_MANAGED,
+            &mut backup,
+            enabled,
+        ) {
+            Ok((changed, dirty)) => {
+                if changed {
+                    report.settings_changed = true;
+                }
+                backup_dirty |= dirty;
+            }
+            Err(err) => report.warnings.push(err),
+        }
+    }
+
+    if enabled {
+        if backup_dirty && !backup.is_empty() {
+            if let Err(err) = save_jsonc_backup(&paths.backup_path, &backup) {
+                report.warnings.push(err);
+            }
+        }
+    } else if backup.is_empty() && had_backup_file {
+        if let Err(e) = fs::remove_file(&paths.backup_path) {
+            if e.kind() != io::ErrorKind::NotFound {
+                report
+                    .warnings
+                    .push(format!("{}: {e}", paths.backup_path.display()));
+            }
+        }
+    } else if backup_dirty {
+        if let Err(err) = save_jsonc_backup(&paths.backup_path, &backup) {
+            report.warnings.push(err);
+        }
+    }
+}
+
+fn wipe_antigravity_crashes(paths: &AntigravityPaths, report: &mut AntigravitySyncReport) {
+    for dir in paths
+        .ide_user_data_dirs
+        .iter()
+        .chain(paths.desktop_user_data_dirs.iter())
+    {
+        wipe_crashpad_queues_in(
+            &dir.join("Crashpad"),
+            &mut report.wiped_files,
+            &mut report.warnings,
+        );
+    }
+    for crash_dir in &paths.crash_dirs {
+        if crash_dir.is_dir()
+            && !fs::symlink_metadata(crash_dir)
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false)
         {
-            for sub in VSCODE_CRASHPAD_SUBDIRS {
-                let target = crashpad_dir.join(sub);
-                if target.is_dir()
-                    && !fs::symlink_metadata(&target)
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false)
-                {
-                    report.wiped_files +=
-                        secure_wipe_dir_contents(&target, &mut report.warnings, true);
+            report.wiped_files +=
+                secure_wipe_dir_contents(crash_dir, &mut report.warnings, true);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gemini (Desktop, CLI, Gemini Code Assist extension)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GeminiSyncReport {
+    pub present: bool,
+    pub desktop_settings_changed: bool,
+    pub cli_settings_changed: bool,
+    pub ext_settings_changed: bool,
+    pub wiped_files: usize,
+    pub warnings: Vec<String>,
+}
+
+impl GeminiSyncReport {
+    pub fn has_changes(&self) -> bool {
+        self.desktop_settings_changed
+            || self.cli_settings_changed
+            || self.ext_settings_changed
+            || self.wiped_files > 0
+    }
+
+    pub fn summary(&self, enabled: bool) -> Option<String> {
+        if !self.has_changes() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if self.desktop_settings_changed {
+            parts.push(if enabled {
+                "обновлён settings.json Desktop"
+            } else {
+                "восстановлен settings.json Desktop"
+            }
+            .to_string());
+        }
+        if self.cli_settings_changed {
+            parts.push(if enabled {
+                "обновлён ~/.gemini/settings.json"
+            } else {
+                "восстановлен ~/.gemini/settings.json"
+            }
+            .to_string());
+        }
+        if self.ext_settings_changed {
+            parts.push(if enabled {
+                "обновлён settings.json расширения"
+            } else {
+                "восстановлен settings.json расширения"
+            }
+            .to_string());
+        }
+        if self.wiped_files > 0 {
+            parts.push(format!("затёрто файлов очередей/Crashpad: {}", self.wiped_files));
+        }
+        let prefix = if enabled {
+            "Отключение телеметрии Gemini применено"
+        } else {
+            "Отключение телеметрии Gemini снято"
+        };
+        Some(format!("{prefix}: {}", parts.join(", ")))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GeminiPaths {
+    desktop_user_data_dirs: Vec<PathBuf>,
+    desktop_crashpad_dirs: Vec<PathBuf>,
+    desktop_exe_present: bool,
+    cli_settings_path: Option<PathBuf>,
+    ext_settings_paths: Vec<PathBuf>,
+    backup_path: PathBuf,
+    ext_backup_path: PathBuf,
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+struct GeminiBackup {
+    #[serde(default)]
+    desktop: BTreeMap<String, BTreeMap<String, Option<Value>>>,
+    #[serde(default)]
+    cli_path: Option<String>,
+    #[serde(default)]
+    cli_parents_created: BTreeMap<String, bool>,
+    #[serde(default)]
+    cli_keys: BTreeMap<String, Option<Value>>,
+}
+
+impl GeminiBackup {
+    fn is_empty(&self) -> bool {
+        self.desktop.is_empty() && self.cli_keys.is_empty() && self.cli_parents_created.is_empty()
+    }
+}
+
+static GEMINI_TARGET: AtomicBool = AtomicBool::new(false);
+static GEMINI_GEN: AtomicU64 = AtomicU64::new(0);
+static GEMINI_LOCK: Mutex<()> = Mutex::new(());
+
+fn detect_gemini_cli_settings_path(gemini_dir: &Path, binary_present: bool) -> Option<PathBuf> {
+    let settings_path = gemini_dir.join("settings.json");
+    if settings_path.is_file() || binary_present {
+        Some(settings_path)
+    } else {
+        None
+    }
+}
+
+fn gemini_cli_binary_present() -> bool {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            #[cfg(windows)]
+            let found = dir.join("gemini.cmd").is_file()
+                || dir.join("gemini.ps1").is_file()
+                || dir.join("gemini.exe").is_file();
+            #[cfg(not(windows))]
+            let found = dir.join("gemini").is_file();
+            if found {
+                return true;
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        if PathBuf::from(appdata)
+            .join(r"npm\node_modules\@google\gemini-cli")
+            .is_dir()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn real_gemini_paths() -> Option<GeminiPaths> {
+    let home = home_dir()?;
+    let backup_dir = crate::dns_forwarder::log_dir();
+    if backup_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let backup_path = backup_dir.join(GEMINI_BACKUP_FILE);
+    let ext_backup_path = backup_dir.join(GEMINI_EXT_BACKUP_FILE);
+    let existing_ext_backup = load_jsonc_backup(&ext_backup_path, "Gemini")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    let mut desktop_user_data_dirs = Vec::new();
+    let mut desktop_crashpad_dirs = Vec::new();
+    let mut ext_settings_paths = Vec::new();
+
+    if let Some(base) = config_base_dir() {
+        let gemini_dir = base.join("Gemini");
+        if gemini_dir.is_dir() {
+            let crashpad = gemini_dir.join("Crashpad");
+            if crashpad.is_dir() {
+                desktop_crashpad_dirs.push(crashpad);
+            }
+            desktop_user_data_dirs.push(gemini_dir);
+        }
+        for (data_name, dot_name) in [
+            ("Code", ".vscode"),
+            ("Code - Insiders", ".vscode-insiders"),
+            ("Antigravity IDE", ".antigravity-ide"),
+            ("Antigravity IDE", ".antigravity"),
+        ] {
+            let settings_path = base.join(data_name).join("User").join("settings.json");
+            let dot_dir = home.join(dot_name);
+            let key = settings_path.to_string_lossy().to_string();
+            if has_extension_with_prefix(&dot_dir, "google.geminicodeassist-")
+                || existing_ext_backup.contains_key(&key)
+            {
+                push_unique_path(&mut ext_settings_paths, settings_path);
+            }
+        }
+    }
+
+    let mut desktop_exe_present = false;
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let root = PathBuf::from(local).join(r"Google\Gemini");
+        if root.join("Gemini.exe").is_file() {
+            desktop_exe_present = true;
+        }
+        let cp = root.join("Crashpad");
+        if cp.is_dir() {
+            push_unique_path(&mut desktop_crashpad_dirs, cp);
+        }
+    }
+
+    let cli_settings_path =
+        detect_gemini_cli_settings_path(&home.join(".gemini"), gemini_cli_binary_present());
+
+    Some(GeminiPaths {
+        desktop_user_data_dirs,
+        desktop_crashpad_dirs,
+        desktop_exe_present,
+        cli_settings_path,
+        ext_settings_paths,
+        backup_path,
+        ext_backup_path,
+    })
+}
+
+fn is_gemini_present(paths: &GeminiPaths) -> bool {
+    !paths.desktop_user_data_dirs.is_empty()
+        || !paths.desktop_crashpad_dirs.is_empty()
+        || paths.desktop_exe_present
+        || paths.cli_settings_path.is_some()
+        || !paths.ext_settings_paths.is_empty()
+}
+
+pub fn is_gemini_present_real() -> bool {
+    real_gemini_paths().is_some_and(|paths| is_gemini_present(&paths))
+}
+
+pub fn sync_gemini_async(
+    enabled: bool,
+    on_done: impl FnOnce(bool, GeminiSyncReport) + Send + 'static,
+) {
+    GEMINI_TARGET.store(enabled, Ordering::SeqCst);
+    let my_gen = GEMINI_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = std::thread::Builder::new()
+        .name("gemini-telemetry".to_string())
+        .spawn(move || {
+            let _guard = GEMINI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if GEMINI_GEN.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            let desired = GEMINI_TARGET.load(Ordering::SeqCst);
+            let report = apply_gemini_real(desired);
+            on_done(desired, report);
+        });
+}
+
+pub fn revert_gemini() -> Result<(), String> {
+    let _guard = GEMINI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    GEMINI_TARGET.store(false, Ordering::SeqCst);
+    GEMINI_GEN.fetch_add(1, Ordering::SeqCst);
+    let report = apply_gemini_real(false);
+    if report.warnings.is_empty() {
+        Ok(())
+    } else {
+        Err(report.warnings.join("; "))
+    }
+}
+
+fn apply_gemini_real(enabled: bool) -> GeminiSyncReport {
+    let Some(paths) = real_gemini_paths() else {
+        return GeminiSyncReport::default();
+    };
+    apply_gemini_at(&paths, enabled)
+}
+
+fn maintain_gemini_periodic_at(paths: &GeminiPaths) -> GeminiSyncReport {
+    let mut report = GeminiSyncReport::default();
+    let present = is_gemini_present(paths);
+    report.present = present;
+    if !present {
+        return report;
+    }
+    wipe_gemini_queues_and_crashpad(paths, &mut report);
+    report
+}
+
+fn load_gemini_backup(path: &Path) -> Result<Option<GeminiBackup>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let parsed = serde_json::from_str(strip_bom(&text))
+                .map_err(|e| format!("{}: ошибка чтения бэкапа Gemini ({e})", path.display()))?;
+            Ok(Some(parsed))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn save_gemini_backup(path: &Path, backup: &GeminiBackup) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let encoded = serde_json::to_string_pretty(backup).map_err(|e| e.to_string())?;
+    crate::patch_ide::write_atomic(path, &encoded)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn apply_gemini_at(paths: &GeminiPaths, enabled: bool) -> GeminiSyncReport {
+    let mut report = GeminiSyncReport::default();
+    let present = is_gemini_present(paths);
+    report.present = present;
+
+    if !enabled {
+        if !present && !paths.backup_path.exists() && !paths.ext_backup_path.exists() {
+            return report;
+        }
+        sync_gemini_json_files(paths, false, &mut report);
+        sync_gemini_ext_files(paths, false, &mut report);
+        return report;
+    }
+
+    if !present {
+        return report;
+    }
+
+    sync_gemini_json_files(paths, true, &mut report);
+    sync_gemini_ext_files(paths, true, &mut report);
+    wipe_gemini_queues_and_crashpad(paths, &mut report);
+    report
+}
+
+fn sync_gemini_json_files(paths: &GeminiPaths, enabled: bool, report: &mut GeminiSyncReport) {
+    let had_backup_file = paths.backup_path.exists();
+    let mut backup = match load_gemini_backup(&paths.backup_path) {
+        Ok(Some(b)) => b,
+        Ok(None) => GeminiBackup::default(),
+        Err(err) => {
+            report.warnings.push(err);
+            return;
+        }
+    };
+    let mut backup_dirty = false;
+
+    const DESKTOP_MANAGED: &[(&str, bool)] = &[
+        ("diagnosticConsent", false),
+        ("hasSeenCrashReportingNotice", true),
+    ];
+
+    if enabled {
+        for dir in &paths.desktop_user_data_dirs {
+            let settings_path = dir.join("settings.json");
+            let file_key = settings_path.to_string_lossy().to_string();
+            let mut root = match read_json_object(&settings_path) {
+                Ok(Some(v)) => v,
+                Ok(None) => json!({}),
+                Err(err) => {
+                    report.warnings.push(err);
+                    continue;
+                }
+            };
+            let Some(obj) = root.as_object_mut() else {
+                continue;
+            };
+            let file_backup = backup.desktop.entry(file_key).or_default();
+            for (k, _) in DESKTOP_MANAGED {
+                if !file_backup.contains_key(*k) {
+                    file_backup.insert((*k).to_string(), obj.get(*k).cloned());
+                    backup_dirty = true;
+                }
+            }
+            let mut changed = false;
+            for (k, val) in DESKTOP_MANAGED {
+                let target = json!(*val);
+                if obj.get(*k) != Some(&target) {
+                    obj.insert((*k).to_string(), target);
+                    changed = true;
+                }
+            }
+            if changed {
+                match serde_json::to_string_pretty(&root) {
+                    Ok(encoded) => {
+                        if let Err(e) = crate::patch_ide::write_atomic(&settings_path, &encoded) {
+                            report
+                                .warnings
+                                .push(format!("{}: {e}", settings_path.display()));
+                        } else {
+                            report.desktop_settings_changed = true;
+                        }
+                    }
+                    Err(e) => report.warnings.push(e.to_string()),
                 }
             }
         }
+
+        if let Some(cli_path) = &paths.cli_settings_path {
+            let (changed, dirty) =
+                apply_gemini_cli_settings(cli_path, &mut backup, true, &mut report.warnings);
+            if changed {
+                report.cli_settings_changed = true;
+            }
+            backup_dirty |= dirty;
+        }
+
+        if backup_dirty && !backup.is_empty() {
+            if let Err(err) = save_gemini_backup(&paths.backup_path, &backup) {
+                report.warnings.push(err);
+            }
+        }
+    } else {
+        let desktop_keys: Vec<String> = backup.desktop.keys().cloned().collect();
+        for file_key in desktop_keys {
+            let settings_path = PathBuf::from(&file_key);
+            let Some(entries) = backup.desktop.remove(&file_key) else {
+                continue;
+            };
+            backup_dirty = true;
+            let Some(mut root) = (match read_json_object(&settings_path) {
+                Ok(v) => v,
+                Err(err) => {
+                    report.warnings.push(err);
+                    backup.desktop.insert(file_key, entries);
+                    continue;
+                }
+            }) else {
+                continue;
+            };
+            let Some(obj) = root.as_object_mut() else {
+                continue;
+            };
+            let mut changed = false;
+            for (k, prev) in &entries {
+                match prev {
+                    Some(val) => {
+                        if obj.get(k) != Some(val) {
+                            obj.insert(k.clone(), val.clone());
+                            changed = true;
+                        }
+                    }
+                    None => {
+                        if obj.remove(k).is_some() {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                match serde_json::to_string_pretty(&root) {
+                    Ok(encoded) => {
+                        if let Err(e) = crate::patch_ide::write_atomic(&settings_path, &encoded) {
+                            report
+                                .warnings
+                                .push(format!("{}: {e}", settings_path.display()));
+                            backup.desktop.insert(file_key, entries);
+                        } else {
+                            report.desktop_settings_changed = true;
+                        }
+                    }
+                    Err(e) => {
+                        report.warnings.push(e.to_string());
+                        backup.desktop.insert(file_key, entries);
+                    }
+                }
+            }
+        }
+
+        let cli_restore_path = paths
+            .cli_settings_path
+            .clone()
+            .or_else(|| backup.cli_path.as_ref().map(PathBuf::from));
+        if let Some(cli_path) = cli_restore_path {
+            let (changed, dirty) =
+                apply_gemini_cli_settings(&cli_path, &mut backup, false, &mut report.warnings);
+            if changed {
+                report.cli_settings_changed = true;
+            }
+            backup_dirty |= dirty;
+        }
+
+        if backup.is_empty() && had_backup_file {
+            if let Err(e) = fs::remove_file(&paths.backup_path) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    report
+                        .warnings
+                        .push(format!("{}: {e}", paths.backup_path.display()));
+                }
+            }
+        } else if backup_dirty {
+            if let Err(err) = save_gemini_backup(&paths.backup_path, &backup) {
+                report.warnings.push(err);
+            }
+        }
+    }
+}
+
+fn apply_gemini_cli_settings(
+    path: &Path,
+    backup: &mut GeminiBackup,
+    enabled: bool,
+    warnings: &mut Vec<String>,
+) -> (bool, bool) {
+    const CLI_MANAGED: &[(&str, &str, bool)] = &[
+        ("privacy", "usageStatisticsEnabled", false),
+        ("telemetry", "enabled", false),
+        ("telemetry", "logPrompts", false),
+    ];
+
+    if !enabled {
+        if backup.cli_keys.is_empty() && backup.cli_parents_created.is_empty() && !path.exists() {
+            return (false, false);
+        }
+        let mut root = match read_json_object(path) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                let dirty = !backup.cli_keys.is_empty() || !backup.cli_parents_created.is_empty();
+                backup.cli_keys.clear();
+                backup.cli_parents_created.clear();
+                backup.cli_path = None;
+                return (false, dirty);
+            }
+            Err(err) => {
+                warnings.push(err);
+                return (false, false);
+            }
+        };
+        let Some(root_obj) = root.as_object_mut() else {
+            return (false, false);
+        };
+        let mut changed = false;
+        let had_backup = !backup.cli_keys.is_empty() || !backup.cli_parents_created.is_empty();
+        if had_backup {
+            for (parent, key, _) in CLI_MANAGED {
+                let full_key = format!("{parent}.{key}");
+                let Some(prev) = backup.cli_keys.get(&full_key) else {
+                    continue;
+                };
+                if let Some(parent_val) = root_obj.get_mut(*parent) {
+                    if let Some(parent_obj) = parent_val.as_object_mut() {
+                        match prev {
+                            Some(val) => {
+                                if parent_obj.get(*key) != Some(val) {
+                                    parent_obj.insert((*key).to_string(), val.clone());
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                if parent_obj.remove(*key).is_some() {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(val) = prev {
+                    let mut map = serde_json::Map::new();
+                    map.insert((*key).to_string(), val.clone());
+                    root_obj.insert((*parent).to_string(), Value::Object(map));
+                    changed = true;
+                }
+            }
+            for parent in ["privacy", "telemetry"] {
+                if backup.cli_parents_created.get(parent) == Some(&true) {
+                    let empty = root_obj
+                        .get(parent)
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| m.is_empty());
+                    if empty {
+                        root_obj.remove(parent);
+                        changed = true;
+                    }
+                }
+            }
+        } else {
+            for (parent, key, target_bool) in CLI_MANAGED {
+                if let Some(parent_obj) = root_obj.get_mut(*parent).and_then(Value::as_object_mut) {
+                    if parent_obj.get(*key) == Some(&json!(*target_bool)) {
+                        parent_obj.remove(*key);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            match serde_json::to_string_pretty(&root) {
+                Ok(encoded) => {
+                    if let Err(e) = crate::patch_ide::write_atomic(path, &encoded) {
+                        warnings.push(format!("{}: {e}", path.display()));
+                        return (false, false);
+                    }
+                }
+                Err(e) => {
+                    warnings.push(e.to_string());
+                    return (false, false);
+                }
+            }
+        }
+        let dirty = had_backup || backup.cli_path.is_some();
+        backup.cli_keys.clear();
+        backup.cli_parents_created.clear();
+        backup.cli_path = None;
+        return (changed, dirty);
+    }
+
+    let mut root = match read_json_object(path) {
+        Ok(Some(v)) => v,
+        Ok(None) => json!({}),
+        Err(err) => {
+            warnings.push(err);
+            return (false, false);
+        }
+    };
+    let Some(root_obj) = root.as_object_mut() else {
+        return (false, false);
+    };
+
+    let mut backup_dirty = false;
+    if backup.cli_path.is_none() {
+        backup.cli_path = Some(path.to_string_lossy().to_string());
+        backup_dirty = true;
+    }
+
+    let mut changed = false;
+    for parent in ["privacy", "telemetry"] {
+        if let Some(existing) = root_obj.get(parent) {
+            if !existing.is_object() {
+                warnings.push(format!(
+                    "Поле {parent} в {} не является объектом",
+                    path.display()
+                ));
+                continue;
+            }
+        } else {
+            root_obj.insert(parent.to_string(), json!({}));
+            if !backup.cli_parents_created.contains_key(parent) {
+                backup.cli_parents_created.insert(parent.to_string(), true);
+                backup_dirty = true;
+            }
+            changed = true;
+        }
+    }
+
+    for (parent, key, target_bool) in CLI_MANAGED {
+        let Some(parent_obj) = root_obj.get_mut(*parent).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let full_key = format!("{parent}.{key}");
+        if !backup.cli_keys.contains_key(&full_key) {
+            backup
+                .cli_keys
+                .insert(full_key, parent_obj.get(*key).cloned());
+            backup_dirty = true;
+        }
+        let target = json!(*target_bool);
+        if parent_obj.get(*key) != Some(&target) {
+            parent_obj.insert((*key).to_string(), target);
+            changed = true;
+        }
+    }
+
+    if changed {
+        if let Some(parent) = path.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                warnings.push(format!("{}: {e}", parent.display()));
+                return (false, backup_dirty);
+            }
+        }
+        match serde_json::to_string_pretty(&root) {
+            Ok(encoded) => {
+                if let Err(e) = crate::patch_ide::write_atomic(path, &encoded) {
+                    warnings.push(format!("{}: {e}", path.display()));
+                    return (false, backup_dirty);
+                }
+            }
+            Err(e) => {
+                warnings.push(e.to_string());
+                return (false, backup_dirty);
+            }
+        }
+    }
+    (changed, backup_dirty)
+}
+
+fn sync_gemini_ext_files(paths: &GeminiPaths, enabled: bool, report: &mut GeminiSyncReport) {
+    let mut backup = match load_jsonc_backup(&paths.ext_backup_path, "Gemini") {
+        Ok(Some(m)) => m,
+        Ok(None) => BTreeMap::new(),
+        Err(err) => {
+            report.warnings.push(err);
+            return;
+        }
+    };
+    let mut backup_dirty = false;
+    let had_backup_file = paths.ext_backup_path.exists();
+
+    let mut targets = paths.ext_settings_paths.clone();
+    if !enabled {
+        for key in backup.keys() {
+            push_unique_path(&mut targets, PathBuf::from(key));
+        }
+    }
+    for settings_path in &targets {
+        let key = settings_path.to_string_lossy().to_string();
+        if !enabled && !settings_path.exists() && !backup.contains_key(&key) {
+            continue;
+        }
+        match apply_jsonc_managed_keys(
+            settings_path,
+            GEMINI_EXT_SETTINGS_MANAGED,
+            &mut backup,
+            enabled,
+        ) {
+            Ok((changed, dirty)) => {
+                if changed {
+                    report.ext_settings_changed = true;
+                }
+                backup_dirty |= dirty;
+            }
+            Err(err) => report.warnings.push(err),
+        }
+    }
+
+    if enabled {
+        if backup_dirty && !backup.is_empty() {
+            if let Err(err) = save_jsonc_backup(&paths.ext_backup_path, &backup) {
+                report.warnings.push(err);
+            }
+        }
+    } else if backup.is_empty() && had_backup_file {
+        if let Err(e) = fs::remove_file(&paths.ext_backup_path) {
+            if e.kind() != io::ErrorKind::NotFound {
+                report
+                    .warnings
+                    .push(format!("{}: {e}", paths.ext_backup_path.display()));
+            }
+        }
+    } else if backup_dirty {
+        if let Err(err) = save_jsonc_backup(&paths.ext_backup_path, &backup) {
+            report.warnings.push(err);
+        }
+    }
+}
+
+fn wipe_gemini_queues_and_crashpad(paths: &GeminiPaths, report: &mut GeminiSyncReport) {
+    for dir in &paths.desktop_user_data_dirs {
+        for name in GEMINI_CLEARCUT_QUEUE_FILES {
+            wipe_path_quiet_busy(&dir.join(name), &mut report.wiped_files, &mut report.warnings);
+        }
+    }
+    for crashpad_dir in &paths.desktop_crashpad_dirs {
+        wipe_crashpad_queues_in(crashpad_dir, &mut report.wiped_files, &mut report.warnings);
     }
 }

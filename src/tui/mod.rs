@@ -153,6 +153,8 @@ enum Row {
     PaidDirectBypassText,
     TelemetryDisableClaude,
     TelemetryDisableVscode,
+    TelemetryDisableAntigravity,
+    TelemetryDisableGemini,
     GroupProxyText,
     GroupProxyOpenRoom,
     GroupProxyCopy,
@@ -751,6 +753,20 @@ impl App {
                 let on = crate::settings::telemetry_disable_vscode();
                 self.worker.send(Cmd::SetTelemetryDisableVscode(!on));
             }
+            Row::TelemetryDisableAntigravity => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let on = crate::settings::telemetry_disable_antigravity();
+                self.worker.send(Cmd::SetTelemetryDisableAntigravity(!on));
+            }
+            Row::TelemetryDisableGemini => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let on = crate::settings::telemetry_disable_gemini();
+                self.worker.send(Cmd::SetTelemetryDisableGemini(!on));
+            }
             Row::Report => self.save_report(),
         }
     }
@@ -959,6 +975,8 @@ impl App {
             rows.push(Row::PaidDirectBypassText);
             rows.push(Row::TelemetryDisableClaude);
             rows.push(Row::TelemetryDisableVscode);
+            rows.push(Row::TelemetryDisableAntigravity);
+            rows.push(Row::TelemetryDisableGemini);
         }
         if crate::gui::report::ENABLED {
             rows.push(Row::Report);
@@ -1035,6 +1053,12 @@ impl App {
             }
             Row::TelemetryDisableVscode => {
                 "VS Code (Stable и Insiders): отключает телеметрию/опросы/эксперименты в settings.json, краш-репорты в argv.json, политики TelemetryLevel=off и EnableFeedback=0, домены телеметрии в PAID и очищает Crashpad. Обновления и Marketplace сохраняются. Без гарантий полноты и эффективности — поведение сторонних приложений может меняться.".into()
+            }
+            Row::TelemetryDisableAntigravity => {
+                "Antigravity (Desktop, IDE, CLI и расширение): отключает телеметрию/опросы/эксперименты в settings.json, краш-репорты в argv.json, политики TelemetryLevel=off и EnableFeedback=0, Clearcut/метрики в PAID и FREE и очищает Crashpad и crashes/. Автообновления, OAuth и Open VSX сохраняются. Без гарантий полноты и эффективности — поведение сторонних приложений может меняться.".into()
+            }
+            Row::TelemetryDisableGemini => {
+                "Gemini (Desktop, CLI и расширение): отключает diagnosticConsent, usageStatisticsEnabled и telemetry.{enabled,logPrompts}, geminicodeassist.enableTelemetry, Streamz/Clearcut/метрики в PAID и FREE и очищает clearcut_offline_queue.json и Crashpad. Автообновления, OAuth и installation_id сохраняются. Без гарантий полноты и эффективности — поведение сторонних приложений может меняться.".into()
             }
             Row::Report => {
                 "Всё, что нужно, чтобы понять, почему Antigravity отвечает или нет — одним текстом для группы.".into()
@@ -1311,6 +1335,34 @@ impl App {
                 switch_line(
                     "      ",
                     "Отключить телеметрию: VS Code",
+                    &state,
+                    busy,
+                    width,
+                )
+            }
+            Row::TelemetryDisableAntigravity => {
+                let state = if crate::settings::telemetry_disable_antigravity() {
+                    State::On
+                } else {
+                    State::Off
+                };
+                switch_line(
+                    "      ",
+                    "Отключить телеметрию: Antigravity (Desktop, IDE, CLI)",
+                    &state,
+                    busy,
+                    width,
+                )
+            }
+            Row::TelemetryDisableGemini => {
+                let state = if crate::settings::telemetry_disable_gemini() {
+                    State::On
+                } else {
+                    State::Off
+                };
+                switch_line(
+                    "      ",
+                    "Отключить телеметрию: Gemini (Desktop и CLI)",
                     &state,
                     busy,
                     width,

@@ -818,12 +818,13 @@ fn main() {
                     .filter_map(crate::paid::PaidApp::from_id)
                     .collect()
             };
+            let reset_hosts = env::args().skip(5).any(|a| a == "--reset-hosts");
             let result = paid_windows::check_worker_user(env::args().nth(4).as_deref())
                 .and_then(|()| {
                     if apps.iter().any(|app| app.is_browser()) {
                         return Err("Для браузеров подключите расширение на вкладке «Интеграция».".into());
                     }
-                    paid_windows::apply_apps_with_report(&apps)
+                    paid_windows::apply_apps_with_options(&apps, reset_hosts)
                 });
             match result {
                 Ok(Some(warning)) => {

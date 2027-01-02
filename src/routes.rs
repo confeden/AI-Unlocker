@@ -937,17 +937,50 @@ thread_local! {
     static SERVING: RefCell<Option<Serving>> = const { RefCell::new(None) };
 }
 
+static GATE_ATTEMPTS: Mutex<Vec<(Instant, String)>> = Mutex::new(Vec::new());
+const GATE_ATTEMPT_WINDOW: Duration = Duration::from_secs(20);
+
+/// Records whether `serve_gate` started handling a request for `host` near `at`
+/// (before any route returned `200`, so `TUNNELS` has no entry yet).
+pub fn saw_gate_attempt_near(at: Instant, host: Option<&str>) -> bool {
+    let want = host.map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+    let Ok(list) = GATE_ATTEMPTS.lock() else {
+        return false;
+    };
+    list.iter().any(|(started, h)| {
+        if let Some(ref w) = want {
+            if h != w {
+                return false;
+            }
+        }
+        if *started <= at {
+            at.duration_since(*started) <= GATE_ATTEMPT_WINDOW
+        } else {
+            started.duration_since(at) <= ATTRIBUTION_SLACK
+        }
+    })
+}
+
 /// Called by the proxy before it offers a gate connection to the routes. The
 /// returned guard ends the record when it goes out of scope, whichever way the
 /// serving code leaves - a record left open would pin every later event on a
 /// tunnel that no longer exists.
 #[must_use]
 pub fn begin_gate_connection(client: &TcpStream, host: &str) -> GateConnection {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(mut list) = GATE_ATTEMPTS.lock() {
+        list.retain(|(at, _)| at.elapsed() <= TUNNEL_MEMORY);
+        list.push((Instant::now(), normalized.clone()));
+        if list.len() > MAX_TUNNEL_RECORDS {
+            let excess = list.len() - MAX_TUNNEL_RECORDS;
+            list.drain(..excess);
+        }
+    }
     let clone = client.try_clone().ok();
     SERVING.with(|s| {
         *s.borrow_mut() = Some(Serving {
             client: clone,
-            host: host.trim_end_matches('.').to_ascii_lowercase(),
+            host: normalized,
             tunnel: None,
             activity: None,
         })
@@ -2450,5 +2483,35 @@ mod tests {
         }
         drop(guard);
         assert!(serving_activity().is_none());
+    }
+
+    #[test]
+    fn saw_gate_attempt_near_checks_window_and_host() {
+        let _turn = turn();
+        let now = Instant::now();
+        if let Ok(mut list) = GATE_ATTEMPTS.lock() {
+            list.clear();
+            list.push((
+                now - Duration::from_secs(5),
+                "daily-cloudcode-pa.googleapis.com".to_string(),
+            ));
+            list.push((
+                now - Duration::from_secs(30),
+                "cloudcode-pa.googleapis.com".to_string(),
+            ));
+        }
+        assert!(saw_gate_attempt_near(
+            now,
+            Some("daily-cloudcode-pa.googleapis.com.")
+        ));
+        assert!(!saw_gate_attempt_near(now, Some("aicode.googleapis.com")));
+        assert!(!saw_gate_attempt_near(
+            now,
+            Some("cloudcode-pa.googleapis.com")
+        ));
+        assert!(saw_gate_attempt_near(now, None));
+        if let Ok(mut list) = GATE_ATTEMPTS.lock() {
+            list.clear();
+        }
     }
 }

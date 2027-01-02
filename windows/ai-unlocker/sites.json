@@ -93,11 +93,21 @@
       "cdn.openai.com",
       "cdn.openaimerge.com",
       "cdn.platform.openai.com",
+      "developers.openai.com",
+      "learn.chatgpt.com",
+      "platform.openai.com",
+      "cookbook.openai.com",
       "oaistatic.com",
       "cdn.oaistatic.com",
       "persistent.oaistatic.com",
       "oaiusercontent.com",
       "files.oaiusercontent.com"
+    ],
+    "aliases": [
+      "developers.openai.com",
+      "learn.chatgpt.com",
+      "platform.openai.com",
+      "cookbook.openai.com"
     ],
     "subdomains": ["oaistatic.com", "oaiusercontent.com"]
   },
@@ -119,8 +129,16 @@
       "s-cdn.anthropic.com",
       "assets-proxy.anthropic.com",
       "platform.claude.com",
+      "docs.claude.com",
+      "docs.anthropic.com",
       "claudeusercontent.com",
       "bridge.claudeusercontent.com"
+    ],
+    "aliases": [
+      "platform.claude.com",
+      "console.anthropic.com",
+      "docs.claude.com",
+      "docs.anthropic.com"
     ],
     "subdomains": ["claudeusercontent.com"]
   }

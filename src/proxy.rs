@@ -262,6 +262,7 @@ const REQUEST_IDLE: Duration = Duration::from_secs(120);
 /// `status_lines_are_crlf_terminated` is what stops that reaching a release.
 pub const RESP_ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 const RESP_BAD_GATEWAY: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\n\r\n";
+const RESP_FORBIDDEN: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
 const RESP_NOT_ALLOWED: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\n\r\n";
 
 // Cleanup only, from here to `untrust_ca`. Up to 2.9.1_27 the fallback route
@@ -2072,6 +2073,11 @@ pub(crate) fn gemini_origin(host: &str) -> bool {
 }
 
 fn serve_free_connect(mut client: TcpStream, host: &str, port: u16) {
+    if crate::paid::is_blocked_telemetry_host(host) {
+        crate::dns_forwarder::log_proxy(&format!("Телеметрия заблокирована: {host}:{port}"));
+        client.write_all(RESP_FORBIDDEN).ok();
+        return;
+    }
     if port == 443
         && free_gemini_active()
         && (is_google_domain(host) || is_gemini_web_host(host))
@@ -2263,6 +2269,13 @@ fn serve_gate(client: TcpStream, host: &str, port: u16) {
         "gate {host}: 502 — ни один маршрут не открылся (пробовали: {tried_text}; tunnel={}, vpn_exit={vpn_state})",
         crate::net::tunnel_up()
     ));
+    crate::gate::record_timeout(crate::gate::TimeoutNote {
+        at: crate::gate::now_unix(),
+        host: host.to_string(),
+        route: String::new(),
+        bypassed: false,
+        all_routes_failed: true,
+    });
     client.write_all(RESP_BAD_GATEWAY).ok();
 }
 

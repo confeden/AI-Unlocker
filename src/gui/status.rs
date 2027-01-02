@@ -117,6 +117,21 @@ impl Answered {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateTimeoutFact {
+    pub ago: Duration,
+    pub count: usize,
+    pub host: String,
+    pub via_proxy: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TimeoutAttribution {
+    pub route: String,
+    pub bypassed: bool,
+    pub all_routes_failed: bool,
+}
+
 /// Everything the verdict is made of. Plain values, so a test can build any
 /// state the window can be in.
 #[derive(Debug, Clone, Default)]
@@ -191,6 +206,28 @@ pub struct Facts {
     pub direct_blocked_10013: Option<Duration>,
     /// Newest third-party local endpoint/unlocker error on port 8047.
     pub third_party_8047: Option<Duration>,
+    /// Newest gate-host request timeout (`context deadline exceeded`, etc.).
+    pub gate_timeout: Option<GateTimeoutFact>,
+    /// Relay attribution for `gate_timeout`, if fresh and stamped after it.
+    pub timeout_note: Option<TimeoutAttribution>,
+    /// Whether the local proxy switch is effectively on.
+    pub local_proxy_on: bool,
+    /// Whether a foreign system proxy is blocking our local proxy.
+    pub foreign_proxy_blocking: bool,
+    /// Whether `hosts` contains foreign entries for core gate hosts.
+    pub foreign_hosts_gate: bool,
+    /// Whether the saved FREE group key was rejected by the pool.
+    pub group_key_rejected: bool,
+    /// Whether the user's own HTTP proxy is currently active.
+    pub own_proxy_active: bool,
+    /// Whether a VPN tunnel is currently detected on the machine.
+    pub vpn_active: bool,
+    /// Known VPN product name on forwarded relay traffic, if any.
+    pub vpn_product: Option<String>,
+    /// Current leader route label reported by the relay.
+    pub active_route: Option<String>,
+    /// True when the relay's route table shows `Group` unusable or benched.
+    pub group_route_stumbled: bool,
     /// WSL distro name if Antigravity 2.0 Desktop is configured to run its server in WSL.
     pub desktop_wsl_distro: Option<String>,
     /// Native Messaging host path blocked by Windows RUNASADMIN / UAC.
@@ -288,6 +325,26 @@ impl Facts {
                 && !proof.route.is_empty())
             .then(|| proof.route.clone())
         });
+        let gate_timeout = gate.gate_timeout.as_ref().map(|t| GateTimeoutFact {
+            ago: aged(t.ago),
+            count: t.count,
+            host: t.host.clone(),
+            via_proxy: t.via_proxy,
+        });
+        let timeout_note = gate_timeout.as_ref().and_then(|t| {
+            if t.ago > crate::gate::RECENT {
+                return None;
+            }
+            let timeout_at = crate::gate::now_unix().saturating_sub(t.ago.as_secs());
+            relay
+                .and_then(|r| r.last_timeout.as_ref())
+                .filter(|n| answers(n.at, timeout_at))
+                .map(|n| TimeoutAttribution {
+                    route: n.route.clone(),
+                    bypassed: n.bypassed,
+                    all_routes_failed: n.all_routes_failed,
+                })
+        });
         Facts {
             admin: s.admin || !cfg!(target_os = "windows"),
             installs_found: s.installs.iter().any(|r| r.path.is_some()),
@@ -338,6 +395,39 @@ impl Facts {
             paid_restart_needed: s.paid_restart_needed.clone(),
             direct_blocked_10013: gate.direct_blocked_10013.map(|d| aged(d.ago)),
             third_party_8047: gate.third_party_8047.map(|d| aged(d.ago)),
+            gate_timeout,
+            timeout_note,
+            local_proxy_on: s.local_proxy.is_on(),
+            foreign_proxy_blocking: matches!(
+                &s.local_proxy,
+                crate::ops::State::Blocked(m) if m.contains("свой прокси")
+            ),
+            foreign_hosts_gate: s.foreign_hosts_gate,
+            group_key_rejected: matches!(
+                &s.group_proxy,
+                crate::ops::State::Partial(m) if m == crate::group::KEY_DEAD_NOTE
+            ),
+            own_proxy_active: s.own_proxy.is_on(),
+            vpn_active: relay.is_some_and(|r| r.tunnel)
+                || matches!(
+                    s.vpn,
+                    Some(
+                        crate::ops::VpnSeen::CarryingClient
+                            | crate::ops::VpnSeen::NotCarryingClient
+                    )
+                ),
+            vpn_product: relay
+                .and_then(|r| r.vpn_product.clone())
+                .filter(|n| !n.is_empty()),
+            active_route: relay
+                .map(|r| r.route.clone())
+                .filter(|r| !r.is_empty()),
+            group_route_stumbled: relay.is_some_and(|r| {
+                r.routes.iter().any(|row| {
+                    row.label == crate::routes::Kind::Group.label()
+                        && (!row.usable || row.bench_left.is_some())
+                })
+            }),
             desktop_wsl_distro: s.desktop_wsl_distro.clone(),
             macos_app_management_blocked: s.macos_app_management_blocked,
             web_uac_blocked: {
@@ -622,6 +712,236 @@ fn paid_error_headline(err: &crate::gate::PaidFailure, err_ago: Duration) -> Hea
         tone: Tone::Action,
         title: title.into(),
         detail,
+        action: None,
+    }
+}
+
+fn gate_timeout_headline(f: &Facts, t: &GateTimeoutFact) -> Headline {
+    let vpn_suffix = f
+        .vpn_product
+        .as_deref()
+        .map_or_else(String::new, |n| format!(" ({n})"));
+    let note = f.timeout_note.as_ref();
+    let bypassed = note.is_some_and(|n| n.bypassed);
+    let all_failed = note.is_some_and(|n| n.all_routes_failed);
+    let attr_route = note.map(|n| n.route.as_str()).filter(|r| !r.is_empty());
+    let ago = ago_text(t.ago);
+
+    if !f.paid_antigravity
+        && f.foreign_hosts_gate
+        && (!f.local_proxy_on || bypassed || !t.via_proxy)
+    {
+        return Headline {
+            tone: Tone::Action,
+            title: "Запрос к Antigravity завис (старые записи в hosts)".into(),
+            detail: format!(
+                "Таймаут запроса к {} ({ago}). В файле hosts найдены сторонние записи для \
+                 серверов Google (часто остаются от других анлокеров и ведут на мёртвый IP). \
+                 Удалите сторонние строки с googleapis.com из hosts и перезапустите Antigravity.",
+                t.host
+            ),
+            action: None,
+        };
+    }
+
+    if !f.paid_antigravity && f.foreign_proxy_blocking {
+        return Headline {
+            tone: Tone::Action,
+            title: "Запрос к Antigravity завис (мешает системный прокси)".into(),
+            detail: format!(
+                "Таймаут запроса к {} ({ago}). В системе задан сторонний прокси, поэтому \
+                 локальный прокси AI Unlocker отключён, и запросы к Google не проходят. \
+                 Отключите системный прокси и перезапустите Antigravity.",
+                t.host
+            ),
+            action: None,
+        };
+    }
+
+    if !f.paid_antigravity && (!f.local_proxy_on || bypassed) {
+        if let Some(b) = &f.door_blocked {
+            return blocked(b, &f.relay_exe);
+        }
+    }
+
+    if !f.paid_antigravity && bypassed {
+        if !f.local_proxy_on {
+            return Headline {
+                tone: Tone::Action,
+                title: "Запрос к Antigravity завис (выключен локальный прокси)".into(),
+                detail: format!(
+                    "Таймаут запроса к {} ({ago}): запрос не попал в обход, потому что выключен \
+                     «Локальный прокси». Включите «Локальный прокси» в «Настройках» и перезапустите \
+                     Antigravity.",
+                    t.host
+                ),
+                action: None,
+            };
+        }
+        return Headline {
+            tone: Tone::Action,
+            title: "Запрос к Antigravity завис (трафик идёт мимо обхода)".into(),
+            detail: format!(
+                "Таймаут запроса к {} ({ago}): запрос не попал в локальный прокси обхода. \
+                 Вероятно, Antigravity был запущен до включения обхода либо трафик перехватывает \
+                 другой VPN или прокси. Полностью закройте и снова откройте Antigravity; если \
+                 включён сторонний VPN — попробуйте отключить его.",
+                t.host
+            ),
+            action: None,
+        };
+    }
+
+    if attr_route == Some(crate::routes::Kind::Own.label())
+        || (!f.paid_antigravity && f.own_proxy_active && attr_route.is_none() && !all_failed)
+    {
+        return Headline {
+            tone: Tone::Action,
+            title: "Запрос к Antigravity завис через ваш прокси".into(),
+            detail: format!(
+                "Таймаут запроса к {} ({ago}) при работе через «Свой HTTP-прокси». Проверьте \
+                 доступность и скорость вашего прокси или временно отключите его в «Настройках».",
+                t.host
+            ),
+            action: None,
+        };
+    }
+
+    if !f.paid_antigravity && f.group_key_rejected {
+        return Headline {
+            tone: Tone::Action,
+            title: "Запрос к Antigravity завис (код FREE перестал работать)".into(),
+            detail: format!(
+                "Таймаут запроса к {} ({ago}). Сервер группы больше не принимает ваш код FREE, \
+                 поэтому трафик пошёл по нестабильному DNS-маршруту. Получите новый код FREE в \
+                 группе и вставьте его в «Настройках».",
+                t.host
+            ),
+            action: None,
+        };
+    }
+
+    if !f.paid_antigravity && all_failed {
+        if f.vpn_active {
+            return Headline {
+                tone: Tone::Action,
+                title: "Запрос к Antigravity завис (VPN мешает обходу)".into(),
+                detail: format!(
+                    "Таймаут запроса к {} ({ago}): ни один маршрут обхода не смог открыть \
+                     соединение. Вероятно, мешает активный VPN{vpn_suffix} (kill-switch или \
+                     блокировка маршрута). Отключите VPN или добавьте службу обхода в исключения VPN.",
+                    t.host
+                ),
+                action: None,
+            };
+        }
+        let license_hint = if !f.free_active {
+            " Также может помочь подключение лицензии FREE или PAID."
+        } else {
+            ""
+        };
+        return Headline {
+            tone: Tone::Action,
+            title: "Нет связи с серверами обхода".into(),
+            detail: format!(
+                "Таймаут запроса к {} ({ago}): ни один маршрут обхода не успел открыть \
+                 соединение. Возможные причины — фильтрация провайдера (DPI), антивирус/файрвол \
+                 или Zapret/GoodbyeDPI.{license_hint}",
+                t.host
+            ),
+            action: None,
+        };
+    }
+
+    if !f.paid_antigravity
+        && f.vpn_active
+        && (f.relay_uses_vpn
+            || attr_route == Some(crate::routes::Kind::Vpn.label())
+            || attr_route == Some(crate::routes::Kind::Direct.label()))
+    {
+        return Headline {
+            tone: Tone::Action,
+            title: "Запрос к Antigravity завис (вероятно, мешает VPN)".into(),
+            detail: format!(
+                "Таймаут запроса к {} ({ago}): соединение оборвалось по таймауту. При активном \
+                 VPN{vpn_suffix} это часто происходит из-за нестабильного сервера VPN или \
+                 kill-switch. Попробуйте временно отключить VPN или сменить сервер.",
+                t.host
+            ),
+            action: None,
+        };
+    }
+
+    if !f.paid_antigravity && !f.free_active {
+        return Headline {
+            tone: Tone::Action,
+            title: "Запрос к Antigravity завис на базовом DNS-маршруте".into(),
+            detail: format!(
+                "Таймаут запроса к {} ({ago}). Обход работает без лицензии FREE/PAID через \
+                 публичный DNS-прокси — он часто перегружается или фильтруется провайдером (DPI). \
+                 Рекомендуется подключить лицензию FREE (код в группе) или PAID. Если запущены \
+                 Zapret/GoodbyeDPI или VPN — попробуйте временно отключить их.",
+                t.host
+            ),
+            action: None,
+        };
+    }
+
+    if !f.paid_antigravity && f.free_active {
+        if attr_route == Some(crate::routes::Kind::Direct.label())
+            || (f.active_route.as_deref() == Some(crate::routes::Kind::Direct.label())
+                && f.group_route_stumbled)
+        {
+            return Headline {
+                tone: Tone::Action,
+                title: "Серверы FREE временно недоступны — запрос завис".into(),
+                detail: format!(
+                    "Таймаут запроса к {} ({ago}). Маршрут FREE временно не ответил, поэтому \
+                     трафик переключился на базовый DNS-маршрут и завис (возможна нагрузка на \
+                     FREE, фильтрация провайдера DPI или активный VPN/Zapret). Подождите минуту \
+                     и нажмите «Try again».",
+                    t.host
+                ),
+                action: None,
+            };
+        }
+        if f.vpn_active {
+            return Headline {
+                tone: Tone::Action,
+                title: "Запрос к Antigravity завис (возможен конфликт с VPN)".into(),
+                detail: format!(
+                    "Таймаут запроса к {} ({ago}) при активном VPN{vpn_suffix}. Попробуйте \
+                     временно отключить VPN или добавить службу обхода в исключения VPN, затем \
+                     нажмите «Try again».",
+                    t.host
+                ),
+                action: None,
+            };
+        }
+        return Headline {
+            tone: Tone::Action,
+            title: "Серверы FREE не успели ответить".into(),
+            detail: format!(
+                "Таймаут запроса к {} ({ago}) при работе через маршрут FREE. Чаще всего это \
+                 пиковая нагрузка на серверы FREE, фильтрация провайдера (DPI / мобильная сеть), \
+                 Zapret/GoodbyeDPI или медленный/нерабочий системный DNS/DoH в Windows. Подождите \
+                 несколько секунд и нажмите «Try again»; если повторяется — проверьте настройки \
+                 DNS/DoH в Windows.",
+                t.host
+            ),
+            action: None,
+        };
+    }
+
+    Headline {
+        tone: Tone::Action,
+        title: "Запрос к Antigravity завис по таймауту".into(),
+        detail: format!(
+            "Таймаут запроса к {} ({ago}). Возможные причины — нестабильный интернет, \
+             сторонний VPN или антивирус/файрвол. Нажмите «Try again»; подробности — во вкладке \
+             «Журнал».",
+            t.host
+        ),
         action: None,
     }
 }
@@ -993,6 +1313,20 @@ pub fn headline(f: &Facts) -> Headline {
                 action: Some(Action::FixPaidRestart),
             };
         }
+    }
+
+    let gate_timeout = f.gate_timeout.as_ref().filter(|t| {
+        t.ago <= crate::gate::RECENT
+            && unanswered(t.ago)
+            && f.refusal.is_none_or(|(r, _)| r > t.ago)
+            && f.dropped.is_none_or(|d| d > t.ago)
+            && !(f.paid_antigravity
+                && f.paid_error
+                    .as_ref()
+                    .is_some_and(|(e, _)| unanswered(*e) && *e <= t.ago + Duration::from_secs(15)))
+    });
+    if let Some(t) = gate_timeout {
+        return gate_timeout_headline(f, t);
     }
 
     if let Some(ago) = f
@@ -1990,6 +2324,10 @@ mod tests {
             claude_telemetry_offer: false,
             telemetry_disable_vscode: true,
             vscode_telemetry_offer: false,
+            telemetry_disable_antigravity: true,
+            antigravity_telemetry_offer: false,
+            telemetry_disable_gemini: true,
+            gemini_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -1998,6 +2336,7 @@ mod tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            foreign_hosts_gate: false,
             macos_app_management_blocked: false,
             relay_egress: None,
         };
@@ -2250,6 +2589,10 @@ mod tests {
             claude_telemetry_offer: false,
             telemetry_disable_vscode: true,
             vscode_telemetry_offer: false,
+            telemetry_disable_antigravity: true,
+            antigravity_telemetry_offer: false,
+            telemetry_disable_gemini: true,
+            gemini_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -2258,6 +2601,7 @@ mod tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            foreign_hosts_gate: false,
             macos_app_management_blocked: false,
             relay_egress: None,
         };
@@ -2490,6 +2834,10 @@ mod tests {
             claude_telemetry_offer: false,
             telemetry_disable_vscode: false,
             vscode_telemetry_offer: false,
+            telemetry_disable_antigravity: false,
+            antigravity_telemetry_offer: false,
+            telemetry_disable_gemini: false,
+            gemini_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: false,
@@ -2503,6 +2851,7 @@ mod tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            foreign_hosts_gate: false,
             macos_app_management_blocked: false,
             relay_egress: None,
         };
@@ -2533,5 +2882,281 @@ mod tests {
             headline(&patched).title,
             "macOS запретил изменение Antigravity"
         );
+    }
+
+    fn timeout_fact(ago: u64, via_proxy: bool) -> GateTimeoutFact {
+        GateTimeoutFact {
+            ago: secs(ago),
+            count: 1,
+            host: "daily-cloudcode-pa.googleapis.com".into(),
+            via_proxy,
+        }
+    }
+
+    #[test]
+    fn gate_timeout_diagnoses_probable_causes_by_priority() {
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, false)),
+            foreign_hosts_gate: true,
+            local_proxy_on: true,
+            ..working()
+        });
+        assert_eq!(h.tone, Tone::Action);
+        assert_eq!(h.title, "Запрос к Antigravity завис (старые записи в hosts)");
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, false)),
+            foreign_proxy_blocking: true,
+            local_proxy_on: false,
+            ..working()
+        });
+        assert_eq!(h.title, "Запрос к Antigravity завис (мешает системный прокси)");
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, false)),
+            door_blocked: Some(crate::gate::Blocker {
+                what: "door".into(),
+                addr: "127.65.71.1:443".into(),
+                cause: "held".into(),
+                by: "other.exe".into(),
+                error: "busy".into(),
+            }),
+            local_proxy_on: false,
+            ..working()
+        });
+        assert_eq!(h.title, "Порт 443 занят другой программой");
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, false)),
+            timeout_note: Some(TimeoutAttribution {
+                bypassed: true,
+                ..Default::default()
+            }),
+            local_proxy_on: false,
+            ..working()
+        });
+        assert_eq!(h.title, "Запрос к Antigravity завис (выключен локальный прокси)");
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, false)),
+            timeout_note: Some(TimeoutAttribution {
+                bypassed: true,
+                ..Default::default()
+            }),
+            local_proxy_on: true,
+            ..working()
+        });
+        assert_eq!(h.title, "Запрос к Antigravity завис (трафик идёт мимо обхода)");
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, true)),
+            own_proxy_active: true,
+            local_proxy_on: true,
+            ..working()
+        });
+        assert_eq!(h.title, "Запрос к Antigravity завис через ваш прокси");
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, true)),
+            group_key_rejected: true,
+            local_proxy_on: true,
+            ..working()
+        });
+        assert_eq!(h.title, "Запрос к Antigravity завис (код FREE перестал работать)");
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, true)),
+            timeout_note: Some(TimeoutAttribution {
+                all_routes_failed: true,
+                ..Default::default()
+            }),
+            vpn_active: true,
+            vpn_product: Some("AmneziaVPN".into()),
+            local_proxy_on: true,
+            ..working()
+        });
+        assert_eq!(h.title, "Запрос к Antigravity завис (VPN мешает обходу)");
+        assert!(h.detail.contains("AmneziaVPN"), "{}", h.detail);
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, true)),
+            timeout_note: Some(TimeoutAttribution {
+                all_routes_failed: true,
+                ..Default::default()
+            }),
+            local_proxy_on: true,
+            ..working()
+        });
+        assert_eq!(h.title, "Нет связи с серверами обхода");
+        assert!(h.detail.contains("FREE или PAID"), "{}", h.detail);
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, true)),
+            vpn_active: true,
+            relay_uses_vpn: true,
+            local_proxy_on: true,
+            ..working()
+        });
+        assert_eq!(h.title, "Запрос к Antigravity завис (вероятно, мешает VPN)");
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, true)),
+            free_active: false,
+            local_proxy_on: true,
+            ..working()
+        });
+        assert_eq!(h.title, "Запрос к Antigravity завис на базовом DNS-маршруте");
+        assert!(h.detail.contains("FREE"), "{}", h.detail);
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, true)),
+            free_active: true,
+            active_route: Some(crate::routes::Kind::Direct.label().into()),
+            group_route_stumbled: true,
+            local_proxy_on: true,
+            ..working()
+        });
+        assert_eq!(h.title, "Серверы FREE временно недоступны — запрос завис");
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, true)),
+            free_active: true,
+            vpn_active: true,
+            local_proxy_on: true,
+            ..working()
+        });
+        assert_eq!(h.title, "Запрос к Antigravity завис (возможен конфликт с VPN)");
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, true)),
+            free_active: true,
+            local_proxy_on: true,
+            ..working()
+        });
+        assert_eq!(h.title, "Серверы FREE не успели ответить");
+
+        let h = headline(&Facts {
+            gate_timeout: Some(timeout_fact(20, true)),
+            paid_antigravity: true,
+            local_proxy_on: true,
+            ..working()
+        });
+        assert_eq!(h.title, "Запрос к Antigravity завис по таймауту");
+    }
+
+    #[test]
+    fn gate_timeout_respects_superseding_events_and_expiry() {
+        let base = Facts {
+            gate_timeout: Some(timeout_fact(30, true)),
+            local_proxy_on: true,
+            ..working()
+        };
+        assert_eq!(
+            headline(&base).title,
+            "Запрос к Antigravity завис на базовом DNS-маршруте"
+        );
+        assert_eq!(
+            headline(&Facts {
+                answer: Some(secs(10)),
+                ..base.clone()
+            })
+            .tone,
+            Tone::Ok
+        );
+        assert_eq!(
+            headline(&Facts {
+                refusal: Some((secs(10), 1)),
+                ..base.clone()
+            })
+            .tone,
+            Tone::Fixing
+        );
+        assert_eq!(
+            headline(&Facts {
+                dropped: Some(secs(10)),
+                ..base.clone()
+            })
+            .title,
+            "Запрос к модели оборвался"
+        );
+        assert_eq!(
+            headline(&Facts {
+                paid_antigravity: true,
+                paid_error: Some((
+                    secs(20),
+                    crate::gate::PaidFailure {
+                        stage: "connect".into(),
+                        status: 0,
+                        summary: "timeout".into(),
+                        host: "daily-cloudcode-pa.googleapis.com".into(),
+                        conn_id: "c1".into(),
+                        ..Default::default()
+                    },
+                )),
+                ..base.clone()
+            })
+            .title,
+            "Нет связи с маршрутом PAID"
+        );
+        assert_eq!(
+            headline(&Facts {
+                gate_timeout: Some(timeout_fact(crate::gate::RECENT.as_secs() + 1, true)),
+                ..base
+            })
+            .title,
+            "Всё включено"
+        );
+    }
+
+    #[test]
+    fn facts_read_populates_timeout_fields_from_status_and_gate() {
+        let mut s = status_with_live_relay();
+        s.local_proxy = crate::ops::State::On;
+        s.foreign_hosts_gate = true;
+        s.group_proxy = crate::ops::State::Partial(crate::group::KEY_DEAD_NOTE.into());
+        s.own_proxy = crate::ops::State::On;
+        s.vpn = Some(crate::ops::VpnSeen::CarryingClient);
+        let now = crate::gate::now_unix();
+        let view = View {
+            gate_timeout: Some(crate::ls_log::GateTimeout {
+                ago: secs(20),
+                count: 3,
+                host: "daily-cloudcode-pa.googleapis.com".into(),
+                via_proxy: true,
+            }),
+            relay: Some(crate::gate::Report {
+                at: now,
+                route: crate::routes::Kind::Direct.label().into(),
+                vpn_product: Some("AmneziaVPN".into()),
+                last_timeout: Some(crate::gate::TimeoutNote {
+                    at: now - 15,
+                    host: "daily-cloudcode-pa.googleapis.com".into(),
+                    route: crate::routes::Kind::Group.label().into(),
+                    bypassed: false,
+                    all_routes_failed: false,
+                }),
+                routes: vec![crate::routes::Row {
+                    label: crate::routes::Kind::Group.label().into(),
+                    usable: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let f = Facts::read(&s, &view, Duration::ZERO);
+        assert!(f.local_proxy_on);
+        assert!(f.foreign_hosts_gate);
+        assert!(f.group_key_rejected);
+        assert!(f.own_proxy_active);
+        assert!(f.vpn_active);
+        assert_eq!(f.vpn_product.as_deref(), Some("AmneziaVPN"));
+        assert_eq!(f.active_route.as_deref(), Some(crate::routes::Kind::Direct.label()));
+        assert!(f.group_route_stumbled);
+        assert_eq!(
+            f.timeout_note.as_ref().map(|n| n.route.as_str()),
+            Some(crate::routes::Kind::Group.label())
+        );
+        assert_eq!(f.gate_timeout.as_ref().map(|t| t.count), Some(3));
     }
 }

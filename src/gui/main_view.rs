@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::status::{self, Action, Tone};
-use super::{theme, widgets, App, DONATE_URL, TELEGRAM_GROUP_URL, TELEGRAM_KEYS_URL};
+use super::{
+    theme, widgets, App, DONATE_URL, TELEGRAM_GROUP_URL, TELEGRAM_KEYS_TG_URL, TELEGRAM_KEYS_URL,
+};
 use crate::ops::{Cap, Cmd, InstallRow, Level, State};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
@@ -92,10 +94,18 @@ pub(super) struct ViewState {
     log_copied: Option<(Instant, bool)>,
     confirm_deactivation: bool,
     confirm_force_patch: Option<(PathBuf, String)>,
+    controls_expanded: bool,
     product_icons: std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
 }
 
 impl ViewState {
+    pub(super) fn with_controls_expanded(expanded: bool) -> Self {
+        Self {
+            controls_expanded: expanded,
+            ..Self::default()
+        }
+    }
+
     fn open(&mut self, page: Page) {
         self.page = page;
         self.setup = None;
@@ -931,6 +941,9 @@ fn free_license_block(
     ui.horizontal(|ui| {
         ui.set_min_height(28.0);
         license_header(ui, "FREE", free_active);
+        if !saved || free_rejected {
+            widgets::badge(ui, "Старт", colors.chrome, colors.muted);
+        }
     });
     ui.add_space(3.0);
     if saved && !free_rejected {
@@ -1013,7 +1026,7 @@ fn free_license_block(
     }
 
     let mut enter = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if !app.main_view.free_cmd_copied {
             if get_free_button(ui, enabled && app.main_view.saving_proxy.is_none())
@@ -1032,7 +1045,7 @@ fn free_license_block(
                     {
                         app.main_view.proxy_saved = None;
                     }
-                    crate::utils::open_url_as_user(TELEGRAM_KEYS_URL);
+                    crate::utils::open_url_as_user(TELEGRAM_KEYS_TG_URL);
                 } else {
                     ui.ctx().copy_text(command);
                     app.main_view.free_manual_activate = true;
@@ -1042,19 +1055,62 @@ fn free_license_block(
                     ));
                 }
             }
-        } else if ui
-            .add_enabled(enabled, egui::Button::new("Открыть Telegram"))
-            .on_hover_text("Открыть Telegram-группу и отправить скопированную команду боту")
-            .clicked()
-        {
-            let command = format!("/free+{}", crate::hwid::pc_code());
-            let should_recopy = crate::utils::clipboard_text().as_deref().is_none_or(|clip| {
-                clip.trim() != command && crate::group_key::looks_like_key(clip).is_none()
-            });
-            if should_recopy {
-                let _ = crate::utils::set_clipboard_text(&command);
+            if !app.main_view.free_manual_activate
+                && ui
+                    .add_enabled(
+                        enabled,
+                        egui::Link::new(
+                            egui::RichText::new("Есть код?")
+                                .size(12.0)
+                                .color(colors.muted),
+                        ),
+                    )
+                    .on_hover_text("Вставить уже полученный код FREE вручную")
+                    .clicked()
+            {
+                app.main_view.free_manual_activate = true;
             }
-            crate::utils::open_url_as_user(TELEGRAM_KEYS_URL);
+        } else {
+            if ui
+                .add_enabled(enabled, egui::Button::new("Открыть Telegram"))
+                .on_hover_text("Открыть Telegram-группу в приложении и отправить скопированную команду боту")
+                .clicked()
+            {
+                let command = format!("/free+{}", crate::hwid::pc_code());
+                let should_recopy = crate::utils::clipboard_text().as_deref().is_none_or(|clip| {
+                    clip.trim() != command && crate::group_key::looks_like_key(clip).is_none()
+                });
+                if should_recopy {
+                    let _ = crate::utils::set_clipboard_text(&command);
+                }
+                crate::utils::open_url_as_user(TELEGRAM_KEYS_TG_URL);
+            }
+            if !app.main_view.free_manual_activate {
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::Link::new(egui::RichText::new("t.me").size(12.0).color(colors.muted)),
+                    )
+                    .on_hover_text("Если приложение Telegram не открылось — открыть ссылку в браузере")
+                    .clicked()
+                {
+                    crate::utils::open_url_as_user(TELEGRAM_KEYS_URL);
+                }
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::Link::new(
+                            egui::RichText::new("Ввести код")
+                                .size(12.0)
+                                .color(colors.muted),
+                        ),
+                    )
+                    .on_hover_text("Вставить полученный код FREE вручную")
+                    .clicked()
+                {
+                    app.main_view.free_manual_activate = true;
+                }
+            }
         }
         if app.main_view.free_manual_activate {
             let field = egui::TextEdit::singleline(&mut app.group_key_input)
@@ -1186,6 +1242,36 @@ fn paid_license_block(
         ui.add_space(3.0);
         let font_size = if color == colors.bad { 12.0 } else { 14.0 };
         ui.add(egui::Label::new(egui::RichText::new(text).size(font_size).color(color)).wrap());
+    } else if app.paid_activation.status_message().is_none() {
+        let extra = app
+            .status
+            .as_ref()
+            .map(found_paid_only_summary)
+            .unwrap_or_default();
+        let summary = if extra.is_empty() {
+            "Выделенные EU-серверы без VPN, Claude, ChatGPT, Codex."
+                .to_string()
+        } else {
+            format!("Выделенные EU-серверы без VPN · найдены: {extra}.")
+        };
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.add(
+                egui::Label::new(egui::RichText::new(summary).size(12.0).color(colors.muted))
+                    .wrap(),
+            );
+            if ui
+                .link(
+                    egui::RichText::new("Сравнить")
+                        .size(12.0)
+                        .color(colors.accent_text),
+                )
+                .clicked()
+            {
+                app.main_view.open(Page::Tariffs);
+            }
+        });
     }
     if let Some(msg) = app.paid_activation.status_message() {
         ui.add(egui::Label::new(egui::RichText::new(msg).size(14.0).color(colors.muted)).wrap());
@@ -1369,7 +1455,12 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
     };
     // Ages on the card count up on their own; without a repaint «минуту назад»
     // would stay «минуту назад» until the mouse moved.
-    if f.refusal.is_some() || f.answer.is_some() || f.dropped.is_some() || f.verify.is_some() {
+    if f.refusal.is_some()
+        || f.answer.is_some()
+        || f.dropped.is_some()
+        || f.gate_timeout.is_some()
+        || f.verify.is_some()
+    {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
@@ -1523,7 +1614,13 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
     match pressed {
         Some(Action::EnableAll) => app.worker.send(Cmd::EnableAll),
         Some(Action::Repair) => app.worker.send(Cmd::Repair),
-        Some(Action::Elevate) => app.request_elevation(),
+        Some(Action::Elevate) => {
+            if !f.patch_on || !f.bypass_on {
+                app.request_elevation_with_enable_all();
+            } else {
+                app.request_elevation();
+            }
+        }
         Some(Action::Verify) => {
             if let Some((_, url)) = &f.verify {
                 crate::utils::open_url_as_user(url);
@@ -1603,12 +1700,315 @@ fn route_badge_box(
 const REPORT_SHOWN_FOR: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
-// Antigravity: the three switches anyone needs, and the installs
+// Antigravity: quickstart, status, and collapsible technical controls
 // ---------------------------------------------------------------------------
 
+fn found_paid_only_labels(status: &crate::ops::Status) -> Vec<&'static str> {
+    status
+        .paid_apps
+        .iter()
+        .filter(|row| {
+            row.found
+                && matches!(
+                    row.app.group(),
+                    crate::paid::PaidGroup::Claude | crate::paid::PaidGroup::Codex
+                )
+        })
+        .map(|row| row.app.label())
+        .collect()
+}
+
+fn found_paid_only_summary(status: &crate::ops::Status) -> String {
+    let found = found_paid_only_labels(status);
+    match found.len() {
+        0 => String::new(),
+        1..=3 => found.join(", "),
+        _ => format!("{}, {} и ещё {}", found[0], found[1], found.len() - 2),
+    }
+}
+
+/// Shows the embedded 2-step quickstart card only for an unconfigured first-run
+/// machine: Antigravity is installed, neither FREE nor PAID is active/eligible,
+/// no model answer has been recorded yet, and no diagnostic blocker requires the
+/// specialized status card.
+fn quickstart_needed(f: &status::Facts, has_license: bool) -> bool {
+    if has_license || f.answer.is_some() || !f.installs_found {
+        return false;
+    }
+    let has_blocker = f.verify.is_some()
+        || f.account_location.is_some()
+        || f.unauthorized.is_some()
+        || f.overloaded.is_some()
+        || f.third_party_8047.is_some()
+        || f.proxy_blocked.is_some()
+        || f.paid_proxy_blocked.is_some()
+        || f.door_blocked.is_some()
+        || f.dns_blocked.is_some()
+        || f.paid_wfp_stale
+        || f.cut_off
+        || f.macos_app_management_blocked
+        || f.desktop_wsl_distro.is_some()
+        || !f.paid_restart_needed.is_empty()
+        || f.direct_blocked_10013.is_some()
+        || f.web_uac_blocked.is_some()
+        || f.refusal.is_some()
+        || f.gate_timeout.is_some()
+        || f.dropped.is_some()
+        || f.paid_error.is_some();
+    !has_blocker
+}
+
+fn has_configured_license(app: &App) -> bool {
+    let paid_active = crate::paid::enabled()
+        || {
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                app.main_view.web.selected() == crate::browser_web::Mode::Paid
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            {
+                false
+            }
+        }
+        || {
+            #[cfg(target_os = "linux")]
+            {
+                app.status
+                    .as_ref()
+                    .is_some_and(|s| s.paid_apps.iter().any(|r| r.active))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        };
+    if paid_active || app.paid_activation.eligible() {
+        return true;
+    }
+    let free_saved = proxy_configured(app, Cap::GroupProxy);
+    let free_rejected = free_saved
+        && matches!(
+            app.status.as_ref().map(|s| &s.group_proxy),
+            Some(State::Partial(_))
+        );
+    free_saved && !free_rejected
+}
+
+fn quickstart_card(app: &mut App, ui: &mut egui::Ui, f: &status::Facts) {
+    let colors = theme::palette(ui);
+    let busy = app.is_busy();
+    let step1_done =
+        f.patch_on && f.bypass_on && f.relay_running && f.rules && !f.relay_outdated;
+    let service_broken = f.bypass_on && (!f.relay_running || f.relay_outdated || !f.rules);
+    let extra_paid = app
+        .status
+        .as_ref()
+        .map(found_paid_only_summary)
+        .unwrap_or_default();
+
+    egui::Frame::new()
+        .fill(colors.card)
+        .stroke(egui::Stroke::new(1.0, colors.line))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+        .inner_margin(egui::Margin::symmetric(14, 9))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Быстрый старт").size(16.5).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let badge_text = if step1_done {
+                        "Шаг 2 из 2"
+                    } else {
+                        "2 шага"
+                    };
+                    widgets::badge(ui, badge_text, colors.soft, colors.accent_text);
+                });
+            });
+            ui.add_space(3.0);
+
+            // Step 1: Enable base bypass (1 click, auto-UAC -> EnableAll on Windows).
+            if step1_done {
+                ui.horizontal(|ui| {
+                    ui.label(widgets::icon_text(
+                        widgets::CHECK,
+                        "1. Базовый обход для Antigravity включён",
+                        colors.ok,
+                    ));
+                });
+            } else {
+                ui.label(
+                    egui::RichText::new("1. Включите базовый обход для Antigravity")
+                        .size(13.5)
+                        .strong(),
+                );
+                let step1_note = if !f.admin {
+                    "Потребуются права администратора — после подтверждения обход включится сам."
+                } else if service_broken {
+                    "Службу обхода нужно перезапустить, чтобы заработал обход ошибки 400."
+                } else {
+                    "Включит вход в аккаунт и обход ошибки 400 (Antigravity закроется на пару секунд)."
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(step1_note)
+                            .size(12.0)
+                            .color(colors.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                let btn_label = if service_broken {
+                    "Починить службу обхода"
+                } else {
+                    "Включить обход"
+                };
+                if widgets::primary(ui, btn_label, !busy).clicked() {
+                    if !f.admin {
+                        app.request_elevation_with_enable_all();
+                    } else if service_broken {
+                        app.worker.send(Cmd::Repair);
+                    } else {
+                        app.worker.send(Cmd::EnableAll);
+                    }
+                }
+            }
+
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(3.0);
+
+            // Step 2: Calm factual choice between FREE (recommended start) and PAID (expanded access).
+            let step2_color = if step1_done {
+                colors.text
+            } else {
+                colors.muted
+            };
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("2. Выберите режим работы в блоке выше")
+                        .size(13.5)
+                        .strong()
+                        .color(step2_color),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .link(
+                            egui::RichText::new("Сравнить FREE и PAID")
+                                .size(12.0)
+                                .color(colors.accent_text),
+                        )
+                        .clicked()
+                    {
+                        app.main_view.open(Page::Tariffs);
+                    }
+                });
+            });
+            ui.add_space(1.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "• FREE (старт, бесплатно) — общие серверы для Antigravity, Gemini и AI Studio. Нажмите «Получить FREE» выше.",
+                    )
+                    .size(12.0)
+                    .color(step2_color),
+                )
+                .wrap(),
+            );
+            let paid_line = if extra_paid.is_empty() {
+                "• PAID (расширенный доступ) — выделенные EU-серверы, закреплённый IP без VPN, защита от утечек, Claude, ChatGPT, Codex и AI-сайты.".to_string()
+            } else {
+                format!(
+                    "• PAID (расширенный доступ) — выделенные EU-серверы, закреплённый IP без VPN и защита от утечек. Найдены: {extra_paid}."
+                )
+            };
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(paid_line)
+                        .size(12.0)
+                        .color(step2_color),
+                )
+                .wrap(),
+            );
+        });
+}
+
+fn overview_controls_summary(app: &App) -> String {
+    if crate::paid::antigravity_enabled() {
+        let auto = app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.watchdog.is_on());
+        return format!(
+            "Режим PAID · Автопатч {}",
+            if auto { "вкл" } else { "выкл" }
+        );
+    }
+    let Some(s) = app.status.as_ref() else {
+        return "Проверка…".into();
+    };
+    let flag = |on: bool| if on { "вкл" } else { "выкл" };
+    format!(
+        "Вход {} · Обход 400 {} · Автопатч {}",
+        flag(s.client_patch.is_on()),
+        flag(s.bypass_on()),
+        flag(s.watchdog.is_on()),
+    )
+}
+
 fn overview(app: &mut App, ui: &mut egui::Ui) {
-    status_card(app, ui);
+    let show_quickstart = facts(app)
+        .filter(|f| quickstart_needed(f, has_configured_license(app)));
+    if let Some(f) = show_quickstart {
+        quickstart_card(app, ui, &f);
+    } else {
+        status_card(app, ui);
+    }
     telemetry_offer_card(app, ui);
+    ui.add_space(6.0);
+
+    let colors = theme::palette(ui);
+    let expanded = app.main_view.controls_expanded;
+    let summary = overview_controls_summary(app);
+    let header_resp = egui::Frame::new()
+        .fill(colors.card)
+        .stroke(egui::Stroke::new(1.0, colors.line))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS_SMALL))
+        .inner_margin(egui::Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (tri_rect, tri_resp) =
+                    ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                egui::collapsing_header::paint_default_icon(
+                    ui,
+                    if expanded { 1.0 } else { 0.0 },
+                    &tri_resp.with_new_rect(tri_rect),
+                );
+                ui.label(
+                    egui::RichText::new("Компоненты обхода")
+                        .size(13.5)
+                        .strong()
+                        .color(colors.text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(summary).size(12.0).color(colors.muted));
+                });
+            });
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Показать или скрыть ручные переключатели обхода");
+    if header_resp.clicked() {
+        let next = !expanded;
+        app.main_view.controls_expanded = next;
+        app.worker.send(Cmd::SetOverviewControlsExpanded(next));
+    }
+
+    if !app.main_view.controls_expanded {
+        return;
+    }
+
     ui.add_space(6.0);
     if ui.available_width() >= 620.0 {
         ui.scope(|ui| {
@@ -2821,10 +3221,19 @@ const CLAUDE_TELEMETRY_INFO: &str = "Claude Code и Claude Desktop: отключ
 
 const VSCODE_TELEMETRY_INFO: &str = "VS Code (Stable и Insiders): отключает телеметрию, опросы и A/B-эксперименты в settings.json, отключает отправку краш-дампов в argv.json, включает политики TelemetryLevel=off и EnableFeedback=0 в Windows, блокирует официальные домены телеметрии Microsoft/VS Code/Application Insights/AppCenter/Copilot в PAID и очищает очередь Crashpad. Обновления VS Code, Marketplace, авторизация и расширения сохраняются.\n\nПримечание: на полноту и эффективность отключения телеметрии не распространяется никаких гарантий — поведение и адреса сторонних приложений могут меняться с обновлениями.";
 
+const ANTIGRAVITY_TELEMETRY_INFO: &str = "Antigravity (Desktop, IDE, CLI и расширение VS Code): отключает телеметрию, опросы и A/B-эксперименты в settings.json IDE и расширения (antigravity.enableTelemetry), отключает краш-репорты в argv.json, включает политики TelemetryLevel=off и EnableFeedback=0 для Antigravity IDE в Windows, блокирует Clearcut/метрики/ошибки (play.googleapis.com, analytics.google.com, clientmetrics-pa.googleapis.com, clouderrorreporting.googleapis.com) в PAID и FREE и очищает очереди Crashpad и crashes/. Автообновления, OAuth, Open VSX, логи и запросы к моделям сохраняются.\n\nПримечание: на полноту и эффективность отключения телеметрии не распространяется никаких гарантий — поведение и адреса сторонних приложений могут меняться с обновлениями.";
+
+const GEMINI_TELEMETRY_INFO: &str = "Gemini (Desktop, CLI и расширение Gemini Code Assist): отключает diagnosticConsent в Desktop, отключает usageStatisticsEnabled, telemetry.enabled и telemetry.logPrompts в ~/.gemini/settings.json, отключает geminicodeassist.enableTelemetry в расширении, блокирует Streamz/Clearcut/метрики/ошибки (play.googleapis.com, play.google.com, analytics.google.com, clientmetrics-pa.googleapis.com, clouderrorreporting.googleapis.com) в PAID и FREE и очищает clearcut_offline_queue.json и Crashpad. Автообновления, OAuth, installation_id и работа моделей сохраняются.\n\nПримечание: на полноту и эффективность отключения телеметрии не распространяется никаких гарантий — поведение и адреса сторонних приложений могут меняться с обновлениями.";
+
 fn telemetry_offer_card(app: &mut App, ui: &mut egui::Ui) {
     let claude_offer = app.status.as_ref().is_some_and(|s| s.claude_telemetry_offer);
     let vscode_offer = app.status.as_ref().is_some_and(|s| s.vscode_telemetry_offer);
-    if !claude_offer && !vscode_offer {
+    let antigravity_offer = app
+        .status
+        .as_ref()
+        .is_some_and(|s| s.antigravity_telemetry_offer);
+    let gemini_offer = app.status.as_ref().is_some_and(|s| s.gemini_telemetry_offer);
+    if !claude_offer && !vscode_offer && !antigravity_offer && !gemini_offer {
         return;
     }
     let colors = theme::palette(ui);
@@ -2885,6 +3294,60 @@ fn telemetry_offer_card(app: &mut App, ui: &mut egui::Ui) {
             });
         });
     }
+    if antigravity_offer {
+        ui.add_space(6.0);
+        widgets::card(ui, |ui| {
+            ui.label(
+                egui::RichText::new("Обнаружен установленный Antigravity. Отключить телеметрию?")
+                    .size(13.5)
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new("Автообновления, OAuth и запросы к моделям сохраняются.")
+                    .size(12.0)
+                    .color(colors.muted),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if widgets::primary(ui, "Отключить телеметрию", enabled).clicked() {
+                    app.worker.send(Cmd::SetTelemetryDisableAntigravity(true));
+                }
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Не напоминать"))
+                    .clicked()
+                {
+                    app.worker.send(Cmd::DismissTelemetryOfferAntigravity);
+                }
+            });
+        });
+    }
+    if gemini_offer {
+        ui.add_space(6.0);
+        widgets::card(ui, |ui| {
+            ui.label(
+                egui::RichText::new("Обнаружен установленный Gemini. Отключить телеметрию?")
+                    .size(13.5)
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new("Автообновления, OAuth и работа моделей сохраняются.")
+                    .size(12.0)
+                    .color(colors.muted),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if widgets::primary(ui, "Отключить телеметрию", enabled).clicked() {
+                    app.worker.send(Cmd::SetTelemetryDisableGemini(true));
+                }
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Не напоминать"))
+                    .clicked()
+                {
+                    app.worker.send(Cmd::DismissTelemetryOfferGemini);
+                }
+            });
+        });
+    }
 }
 
 fn telemetry_settings_section(app: &mut App, ui: &mut egui::Ui) {
@@ -2925,6 +3388,49 @@ fn telemetry_settings_section(app: &mut App, ui: &mut egui::Ui) {
     ) {
         app.worker
             .send(Cmd::SetTelemetryDisableVscode(app.telemetry_disable_vscode));
+    }
+    ui.add_space(4.0);
+    if widgets::switch_row(
+        ui,
+        &mut app.telemetry_disable_antigravity,
+        enabled,
+        "Antigravity (Desktop, IDE, CLI)",
+        |ui| {
+            ui.horizontal(|ui| {
+                control_label(
+                    ui,
+                    widgets::SETTINGS,
+                    "Antigravity (Desktop, IDE, CLI)",
+                    ANTIGRAVITY_TELEMETRY_INFO,
+                );
+                widgets::tooltip_button(ui, ANTIGRAVITY_TELEMETRY_INFO);
+            });
+        },
+    ) {
+        app.worker.send(Cmd::SetTelemetryDisableAntigravity(
+            app.telemetry_disable_antigravity,
+        ));
+    }
+    ui.add_space(4.0);
+    if widgets::switch_row(
+        ui,
+        &mut app.telemetry_disable_gemini,
+        enabled,
+        "Gemini (Desktop и CLI)",
+        |ui| {
+            ui.horizontal(|ui| {
+                control_label(
+                    ui,
+                    widgets::SETTINGS,
+                    "Gemini (Desktop и CLI)",
+                    GEMINI_TELEMETRY_INFO,
+                );
+                widgets::tooltip_button(ui, GEMINI_TELEMETRY_INFO);
+            });
+        },
+    ) {
+        app.worker
+            .send(Cmd::SetTelemetryDisableGemini(app.telemetry_disable_gemini));
     }
 }
 
@@ -4080,6 +4586,10 @@ mod panel_tests {
             claude_telemetry_offer: false,
             telemetry_disable_vscode: true,
             vscode_telemetry_offer: false,
+            telemetry_disable_antigravity: true,
+            antigravity_telemetry_offer: false,
+            telemetry_disable_gemini: true,
+            gemini_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4088,6 +4598,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            foreign_hosts_gate: false,
             macos_app_management_blocked: false,
             relay_egress: None,
         };
@@ -4140,6 +4651,8 @@ mod panel_tests {
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
             telemetry_disable_vscode: true,
+            telemetry_disable_antigravity: true,
+            telemetry_disable_gemini: true,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -4199,6 +4712,10 @@ mod panel_tests {
             claude_telemetry_offer: false,
             telemetry_disable_vscode: true,
             vscode_telemetry_offer: false,
+            telemetry_disable_antigravity: true,
+            antigravity_telemetry_offer: false,
+            telemetry_disable_gemini: true,
+            gemini_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: false,
@@ -4207,6 +4724,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            foreign_hosts_gate: false,
             macos_app_management_blocked: false,
             relay_egress: None,
         };
@@ -4258,6 +4776,8 @@ mod panel_tests {
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
             telemetry_disable_vscode: true,
+            telemetry_disable_antigravity: true,
+            telemetry_disable_gemini: true,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -4328,6 +4848,10 @@ mod panel_tests {
             claude_telemetry_offer: false,
             telemetry_disable_vscode: true,
             vscode_telemetry_offer: false,
+            telemetry_disable_antigravity: true,
+            antigravity_telemetry_offer: false,
+            telemetry_disable_gemini: true,
+            gemini_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4336,6 +4860,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            foreign_hosts_gate: false,
             macos_app_management_blocked: false,
             relay_egress: None,
         };
@@ -4393,6 +4918,8 @@ mod panel_tests {
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
             telemetry_disable_vscode: true,
+            telemetry_disable_antigravity: true,
+            telemetry_disable_gemini: true,
             last_icon_dark: None,
         };
         let input = egui::RawInput {
@@ -4596,6 +5123,10 @@ mod panel_tests {
             claude_telemetry_offer: false,
             telemetry_disable_vscode: true,
             vscode_telemetry_offer: false,
+            telemetry_disable_antigravity: true,
+            antigravity_telemetry_offer: false,
+            telemetry_disable_gemini: true,
+            gemini_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4604,6 +5135,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            foreign_hosts_gate: false,
             macos_app_management_blocked: false,
             relay_egress: None,
         };
@@ -4650,6 +5182,8 @@ mod panel_tests {
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
             telemetry_disable_vscode: true,
+            telemetry_disable_antigravity: true,
+            telemetry_disable_gemini: true,
             last_icon_dark: None,
         };
         let run_overview = |app: &mut App| {
@@ -4877,6 +5411,10 @@ mod panel_tests {
             claude_telemetry_offer: false,
             telemetry_disable_vscode: true,
             vscode_telemetry_offer: false,
+            telemetry_disable_antigravity: true,
+            antigravity_telemetry_offer: false,
+            telemetry_disable_gemini: true,
+            gemini_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -4885,6 +5423,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            foreign_hosts_gate: false,
             macos_app_management_blocked: false,
             relay_egress: None,
         };
@@ -4943,6 +5482,8 @@ mod panel_tests {
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
             telemetry_disable_vscode: true,
+            telemetry_disable_antigravity: true,
+            telemetry_disable_gemini: true,
             last_icon_dark: None,
         };
         let settings_out = ctx.run_ui(
@@ -5050,6 +5591,8 @@ mod panel_tests {
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
             telemetry_disable_vscode: true,
+            telemetry_disable_antigravity: true,
+            telemetry_disable_gemini: true,
             last_icon_dark: None,
         };
 
@@ -5182,6 +5725,8 @@ mod panel_tests {
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
             telemetry_disable_vscode: true,
+            telemetry_disable_antigravity: true,
+            telemetry_disable_gemini: true,
             last_icon_dark: None,
         };
         let row = InstallRow {
@@ -5395,6 +5940,10 @@ mod panel_tests {
             claude_telemetry_offer: false,
             telemetry_disable_vscode: true,
             vscode_telemetry_offer: false,
+            telemetry_disable_antigravity: true,
+            antigravity_telemetry_offer: false,
+            telemetry_disable_gemini: true,
+            gemini_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -5403,6 +5952,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            foreign_hosts_gate: false,
             macos_app_management_blocked: false,
             relay_egress: None,
         };
@@ -5448,6 +5998,8 @@ mod panel_tests {
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
             telemetry_disable_vscode: true,
+            telemetry_disable_antigravity: true,
+            telemetry_disable_gemini: true,
             last_icon_dark: None,
         };
 
@@ -5578,6 +6130,8 @@ mod panel_tests {
             paid_linux_direct_net: false,
             telemetry_disable_claude: true,
             telemetry_disable_vscode: true,
+            telemetry_disable_antigravity: true,
+            telemetry_disable_gemini: true,
             last_icon_dark: None,
         };
         (app, rx)
@@ -5978,6 +6532,10 @@ mod panel_tests {
             claude_telemetry_offer: true,
             telemetry_disable_vscode: false,
             vscode_telemetry_offer: false,
+            telemetry_disable_antigravity: false,
+            antigravity_telemetry_offer: false,
+            telemetry_disable_gemini: false,
+            gemini_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -5986,6 +6544,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            foreign_hosts_gate: false,
             macos_app_management_blocked: false,
             relay_egress: None,
         });
@@ -6094,6 +6653,10 @@ mod panel_tests {
             claude_telemetry_offer: false,
             telemetry_disable_vscode: false,
             vscode_telemetry_offer: true,
+            telemetry_disable_antigravity: false,
+            antigravity_telemetry_offer: false,
+            telemetry_disable_gemini: false,
+            gemini_telemetry_offer: false,
             relay_outdated: false,
             relay_running: true,
             rules: true,
@@ -6102,6 +6665,7 @@ mod panel_tests {
             paid_cli_warnings: Vec::new(),
             paid_restart_needed: Vec::new(),
             desktop_wsl_distro: None,
+            foreign_hosts_gate: false,
             macos_app_management_blocked: false,
             relay_egress: None,
         });
@@ -6156,5 +6720,318 @@ mod panel_tests {
             rx.try_recv(),
             Ok(Cmd::DismissTelemetryOfferVscode)
         ));
+    }
+
+    #[test]
+    fn overview_shows_antigravity_and_gemini_telemetry_offers_and_dispatches_cmds() {
+        for (is_ag, expected_label, expected_set, expected_dismiss) in [
+            (
+                true,
+                "Antigravity",
+                Cmd::SetTelemetryDisableAntigravity(true),
+                Cmd::DismissTelemetryOfferAntigravity,
+            ),
+            (
+                false,
+                "Gemini",
+                Cmd::SetTelemetryDisableGemini(true),
+                Cmd::DismissTelemetryOfferGemini,
+            ),
+        ] {
+            let (mut app, rx) = force_patch_test_app();
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let run_card = |app: &mut App, events: Vec<egui::Event>, time: f64| {
+                let mut texts = Vec::new();
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(940.0, 400.0),
+                        )),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |root| {
+                        egui::CentralPanel::default().show(root, |ui| {
+                            telemetry_offer_card(app, ui);
+                        });
+                    },
+                );
+                for shape in &out.shapes {
+                    if let egui::epaint::Shape::Text(text) = &shape.shape {
+                        texts.push((text.galley.job.text.clone(), text.visual_bounding_rect()));
+                    }
+                }
+                out.textures_delta.clear();
+                texts
+            };
+
+            app.status = Some(crate::ops::Status {
+                admin: true,
+                installs: Vec::new(),
+                client_patch: State::On,
+                watchdog: State::On,
+                dns: State::On,
+                local_proxy: State::On,
+                own_proxy: State::Off,
+                group_proxy: State::Off,
+                own_proxy_configured: false,
+                group_proxy_configured: false,
+                dns_rotation: State::On,
+                vpn: None,
+                own_proxy_text: String::new(),
+                custom_dns_text: String::new(),
+                paid_linux_direct_net: false,
+                paid_direct_bypass: String::new(),
+                telemetry_disable_claude: true,
+                claude_telemetry_offer: false,
+                telemetry_disable_vscode: true,
+                vscode_telemetry_offer: false,
+                telemetry_disable_antigravity: !is_ag,
+                antigravity_telemetry_offer: is_ag,
+                telemetry_disable_gemini: is_ag,
+                gemini_telemetry_offer: !is_ag,
+                relay_outdated: false,
+                relay_running: true,
+                rules: true,
+                providers: Vec::new(),
+                paid_apps: Vec::new(),
+                paid_cli_warnings: Vec::new(),
+                paid_restart_needed: Vec::new(),
+                desktop_wsl_distro: None,
+                foreign_hosts_gate: false,
+                macos_app_management_blocked: false,
+                relay_egress: None,
+            });
+            let _ = run_card(&mut app, Vec::new(), 0.2);
+            let shown = run_card(&mut app, Vec::new(), 0.3);
+            assert!(shown.iter().any(|(t, _)| t.contains(expected_label)));
+            let enable_pos = shown
+                .iter()
+                .find(|(t, _)| t == "Отключить телеметрию")
+                .map(|(_, r)| r.center())
+                .expect("missing enable button");
+            let dismiss_pos = shown
+                .iter()
+                .find(|(t, _)| t == "Не напоминать")
+                .map(|(_, r)| r.center())
+                .expect("missing dismiss button");
+
+            for (pos, t) in [(enable_pos, 0.4), (dismiss_pos, 0.6)] {
+                let _ = run_card(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    t,
+                );
+                let _ = run_card(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    t + 0.1,
+                );
+            }
+
+            let got_set = rx.try_recv().expect("expected enable cmd");
+            let got_dismiss = rx.try_recv().expect("expected dismiss cmd");
+            assert_eq!(std::mem::discriminant(&got_set), std::mem::discriminant(&expected_set));
+            assert_eq!(
+                std::mem::discriminant(&got_dismiss),
+                std::mem::discriminant(&expected_dismiss)
+            );
+        }
+    }
+
+    #[test]
+    fn quickstart_card_shows_for_new_user_hides_after_license_or_blocker_and_fits_window() {
+        let mut f = status::Facts {
+            admin: false,
+            installs_found: true,
+            patch_on: false,
+            bypass_on: false,
+            ..Default::default()
+        };
+        assert!(quickstart_needed(&f, false));
+        assert!(!quickstart_needed(&f, true));
+
+        f.answer = Some(Duration::from_secs(5));
+        assert!(!quickstart_needed(&f, false));
+        f.answer = None;
+
+        f.cut_off = true;
+        assert!(!quickstart_needed(&f, false));
+        f.cut_off = false;
+
+        f.installs_found = false;
+        assert!(!quickstart_needed(&f, false));
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let size = egui::vec2(940.0, 650.0);
+        let (worker, _worker_rx) = crate::ops::test_worker();
+        let status_snapshot = crate::ops::Status {
+            admin: false,
+            installs: vec![InstallRow {
+                path: Some(PathBuf::from(r"C:\Antigravity")),
+                label: "Antigravity 2.0",
+                patched: Some(false),
+                manual: false,
+            }],
+            client_patch: State::Off,
+            watchdog: State::Off,
+            dns: State::Off,
+            local_proxy: State::Off,
+            own_proxy: State::Off,
+            group_proxy: State::Off,
+            own_proxy_configured: false,
+            group_proxy_configured: false,
+            dns_rotation: State::On,
+            vpn: None,
+            own_proxy_text: String::new(),
+            custom_dns_text: String::new(),
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
+            telemetry_disable_claude: false,
+            claude_telemetry_offer: false,
+            telemetry_disable_vscode: false,
+            vscode_telemetry_offer: false,
+            telemetry_disable_antigravity: false,
+            antigravity_telemetry_offer: false,
+            telemetry_disable_gemini: false,
+            gemini_telemetry_offer: false,
+            relay_outdated: false,
+            relay_running: false,
+            rules: false,
+            providers: Vec::new(),
+            paid_apps: vec![crate::paid::PaidAppStatus {
+                app: crate::paid::PaidApp::ClaudeCode,
+                found: true,
+                active: false,
+                path_hint: None,
+            }],
+            paid_cli_warnings: Vec::new(),
+            paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
+            foreign_hosts_gate: false,
+            macos_app_management_blocked: false,
+            relay_egress: None,
+        };
+        let mut app = App {
+            screen: super::super::Screen::Main,
+            paid_activation: super::super::paid_activation::PaidActivation::default(),
+            #[cfg(debug_assertions)]
+            store_test: None,
+            update: None,
+            update_watcher: crate::update::UpdateWatcher::inert(),
+            update_rx: std::sync::mpsc::channel().1,
+            update_status: crate::update::CheckStatus::UpToDate,
+            last_update_error: None,
+            app_update: super::super::update_controls::Update::default(),
+            #[cfg(windows)]
+            startup: super::super::windows_controls::Startup::default(),
+            #[cfg(windows)]
+            tray: super::super::tray::Tray::inert(),
+            worker,
+            events: std::sync::mpsc::channel().1,
+            status: Some(status_snapshot),
+            gate: crate::gate::View::default(),
+            gate_at: Instant::now(),
+            gate_rx: std::sync::mpsc::channel().1,
+            log: Vec::new(),
+            log_all_selected: false,
+            busy: None,
+            main_view: ViewState::default(),
+            own_proxy_input: String::new(),
+            custom_dns_input: String::new(),
+            paid_direct_bypass_input: String::new(),
+            group_key_input: String::new(),
+            providers_local: Vec::new(),
+            providers_reordering: false,
+            vpn_path_copied: None,
+            path_dialog: None,
+            path_dialog_error: None,
+            report_saved: None,
+            report_clipboard_at: None,
+            last_paid_restart_check: None,
+            frames: 4,
+            theme: crate::settings::ThemeMode::System,
+            paid_system_route: false,
+            paid_linux_direct_net: false,
+            telemetry_disable_claude: false,
+            telemetry_disable_vscode: false,
+            telemetry_disable_antigravity: false,
+            telemetry_disable_gemini: false,
+            last_icon_dark: None,
+        };
+
+        let mut content_bottom = 0.0f32;
+        let mut panel_bottom = 0.0f32;
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |root| {
+                let colors = theme::palette(root);
+                footer_panel(colors).show(root, |ui| footer(&mut app, ui));
+                egui::Panel::left("main-nav-quickstart-test")
+                    .exact_size(172.0)
+                    .show(root, |ui| navigation(&mut app, ui));
+                egui::CentralPanel::default().show(root, |ui| {
+                    panel_bottom = ui.available_rect_before_wrap().bottom();
+                    content_bottom = egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(24, 14))
+                        .show(ui, |ui| page_content(&mut app, ui))
+                        .response
+                        .rect
+                        .bottom();
+                });
+            },
+        );
+        let joined: String = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        out.drop_without_applying_deltas();
+
+        assert!(joined.contains("Быстрый старт"), "{joined}");
+        assert!(joined.contains("Включить обход"), "{joined}");
+        assert!(joined.contains("Claude Code"), "{joined}");
+        assert!(joined.contains("Компоненты обхода"), "{joined}");
+        // Technical switches stay collapsed by default.
+        assert!(!joined.contains("Обход через DNS-AI"), "{joined}");
+        // Forbidden Russian word check (whole words starting with "платн", allowing "бесплатно").
+        assert!(
+            !joined
+                .to_lowercase()
+                .split(|c: char| !c.is_alphabetic())
+                .any(|w| w.starts_with("платн")),
+            "{joined}"
+        );
+        assert!(
+            content_bottom <= panel_bottom,
+            "Quickstart overview ({content_bottom}) must fit within panel ({panel_bottom}) without scrolling"
+        );
     }
 }

@@ -216,6 +216,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 99 = Allow quotty.exe through PAID loopback proxy strictly for active quota hosts (chatgpt.com, api.anthropic.com on :443).
 /// 100 = Ignore post-client-EOF upstream teardown errors in tls_pump and avoid blaming PAID servers for client/tunnel drops.
 /// 101 = Require consecutive silent closes before benching a route (higher threshold for proven Kind::Group with open tunnels).
+/// 102 = Add Antigravity and Gemini telemetry domain filtering (PAID & FREE) and periodic crash/Clearcut queue relay hygiene.
+/// 103 = Attribute gate-host request timeouts (context deadline exceeded, TLS/i/o timeouts) and gate-502 failures in gate.json.
 /// 104 = Add ChatGPT Desktop Skydive support (scoped temporary HKCU proxy env relaunch with crash recovery + narrow Skydive.exe WFP UDP permit).
 pub const RELAY_VERSION: u32 = 104;
 
@@ -957,6 +959,9 @@ fn answer_log(hits: &[(std::path::PathBuf, ls_log::Tally)]) {
     let mut drops = 0usize;
     let mut dropped_ago: Option<Duration> = None;
     let mut dropped_host: Option<String> = None;
+    let mut timeouts = 0usize;
+    let mut timeout_ago: Option<Duration> = None;
+    let mut timeout_host: Option<String> = None;
     let mut direct_blocked_10013 = 0usize;
     for (path, t) in hits {
         let file = path
@@ -988,10 +993,15 @@ fn answer_log(hits: &[(std::path::PathBuf, ls_log::Tally)]) {
         refusals += t.refusals;
         answers += t.answers;
         drops += t.drops;
+        timeouts += t.timeouts;
         if t.dropped_ago.is_some() && newest(dropped_ago, t.dropped_ago) == t.dropped_ago {
             dropped_host = t.dropped_host.clone();
         }
         dropped_ago = newest(dropped_ago, t.dropped_ago);
+        if t.timeout_ago.is_some() && newest(timeout_ago, t.timeout_ago) == t.timeout_ago {
+            timeout_host = t.timeout_host.clone();
+        }
+        timeout_ago = newest(timeout_ago, t.timeout_ago);
         if t.refused_ago.is_some() && newest(refused_ago, t.refused_ago) == t.refused_ago {
             refused_host = t.refused_host.clone();
         }
@@ -1012,6 +1022,7 @@ fn answer_log(hits: &[(std::path::PathBuf, ls_log::Tally)]) {
     let refusal = (refusals > 0).then(|| when(refused_ago)).flatten();
     let answer = (answers > 0).then(|| when(answered_ago)).flatten();
     let drop = (drops > 0).then(|| when(dropped_ago)).flatten();
+    let timeout = (timeouts > 0).then(|| when(timeout_ago)).flatten();
     match (refusal, answer) {
         (Some(r), Some(a)) if a < r => {
             on_answers(answers, a, answered_host.as_deref());
@@ -1035,6 +1046,11 @@ fn answer_log(hits: &[(std::path::PathBuf, ls_log::Tally)]) {
             dropped_host.as_deref(),
             answer.is_some_and(|a| a > d),
         );
+    }
+    if let Some(t_at) = timeout {
+        if !answer.is_some_and(|a| a > t_at) {
+            on_timeouts(timeouts, t_at, timeout_host.as_deref());
+        }
     }
     if direct_blocked_10013 > 0 && crate::paid::antigravity_enabled() {
         on_direct_blocked_10013(direct_blocked_10013);
@@ -1137,6 +1153,63 @@ fn on_drops(count: usize, at: Instant, host: Option<&str>, answered_after: bool)
             "обрыв соединения при ответе модели {streak} раз подряд по «{}», но маршрут уже отложен или недавно отвечал — не тронут",
             kind.label()
         )),
+    }
+}
+
+fn on_timeouts(count: usize, at: Instant, host: Option<&str>) {
+    let host_name = host.unwrap_or("daily-cloudcode-pa.googleapis.com");
+    match routes::attribute_any(at, host) {
+        Some(routes::Attributed::Free(kind, _)) => {
+            log_proxy(&format!(
+                "таймаут запроса к {host_name} (маршрут «{}», x{count})",
+                kind.label()
+            ));
+            gate::record_timeout(gate::TimeoutNote {
+                at: gate::now_unix(),
+                host: host_name.to_string(),
+                route: kind.label().to_string(),
+                bypassed: false,
+                all_routes_failed: false,
+            });
+        }
+        Some(routes::Attributed::Paid(_, _)) => {
+            log_proxy(&format!(
+                "таймаут запроса к {host_name} (маршрут «{}», x{count})",
+                routes::PAID_LABEL
+            ));
+            gate::record_timeout(gate::TimeoutNote {
+                at: gate::now_unix(),
+                host: host_name.to_string(),
+                route: routes::PAID_LABEL.to_string(),
+                bypassed: false,
+                all_routes_failed: false,
+            });
+        }
+        None => {
+            if routes::saw_gate_attempt_near(at, host) {
+                log_proxy(&format!(
+                    "таймаут запроса к {host_name} — маршруты обхода не успели открыть соединение (x{count})"
+                ));
+                gate::record_timeout(gate::TimeoutNote {
+                    at: gate::now_unix(),
+                    host: host_name.to_string(),
+                    route: String::new(),
+                    bypassed: false,
+                    all_routes_failed: true,
+                });
+            } else {
+                log_proxy(&format!(
+                    "таймаут запроса к {host_name} — запрос не попал в наш прокси (мимо обхода, x{count})"
+                ));
+                gate::record_timeout(gate::TimeoutNote {
+                    at: gate::now_unix(),
+                    host: host_name.to_string(),
+                    route: String::new(),
+                    bypassed: true,
+                    all_routes_failed: false,
+                });
+            }
+        }
     }
 }
 

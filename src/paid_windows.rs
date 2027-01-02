@@ -2462,9 +2462,16 @@ pub fn transition_apps(desired: &[PaidApp]) -> Result<(), String> {
 }
 
 pub fn transition_apps_with_report(desired: &[PaidApp]) -> Result<Option<String>, String> {
+    transition_apps_with_options(desired, false)
+}
+
+pub fn transition_apps_with_options(
+    desired: &[PaidApp],
+    reset_hosts: bool,
+) -> Result<Option<String>, String> {
     let normalized = normalize_apps(desired);
-    if crate::utils::is_admin() || !needs_admin_for(&normalized) {
-        return apply_apps_with_report(&normalized);
+    if crate::utils::is_admin() || (!reset_hosts && !needs_admin_for(&normalized)) {
+        return apply_apps_with_options(&normalized, reset_hosts);
     }
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let arg = if normalized.is_empty() {
@@ -2483,7 +2490,8 @@ pub fn transition_apps_with_report(desired: &[PaidApp]) -> Result<Option<String>
     let _ = fs::remove_file(&err_path);
     let err_arg = err_path.to_string_lossy().replace('"', "");
     let initiating_sid = crate::paid_firewall::current_sid()?;
-    let args = format!("--set-paid-apps {arg} \"{err_arg}\" {initiating_sid}");
+    let reset_flag = if reset_hosts { " --reset-hosts" } else { "" };
+    let args = format!("--set-paid-apps {arg} \"{err_arg}\" {initiating_sid}{reset_flag}");
     let script = build_elevated_worker_script(&exe, &args);
     let output = crate::utils::powershell_within(
         &format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; {script}"),
@@ -3634,20 +3642,46 @@ pub(crate) fn check_paid_cleanup() -> Result<(), String> {
     check_chatgpt_transition(&crate::paid::active_apps(), &[], false, running_for)
 }
 
+pub fn hosts_issue_for_transition(desired: &[PaidApp]) -> Option<crate::hosts_pin::HostsIssue> {
+    let desired = normalize_apps(desired);
+    let previous = crate::paid::active_apps();
+    let policy = PolicyState::current();
+    let refresh = policy.as_ref().is_none_or(|state| state.verify(&previous).is_err());
+    let reapply = refresh || (!previous.is_empty() && desired == previous);
+    let browser_change = browser_only_transition(&previous, &desired, reapply);
+    let was_ag = previous.iter().any(|&app| is_windows_antigravity(app));
+    let want_ag = desired.iter().any(|&app| is_windows_antigravity(app));
+    if !browser_change && want_ag && (!was_ag || reapply) {
+        crate::hosts_pin::inspect_hosts_file().ok().flatten()
+    } else {
+        None
+    }
+}
+
 pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
     apply_apps_with_report(desired).map(|_| ())
 }
 
 pub fn apply_apps_with_report(desired: &[PaidApp]) -> Result<Option<String>, String> {
+    apply_apps_with_options(desired, false)
+}
+
+pub fn apply_apps_with_options(
+    desired: &[PaidApp],
+    reset_hosts: bool,
+) -> Result<Option<String>, String> {
     let desired = normalize_apps(desired);
-    if needs_admin_for(&desired) {
+    if reset_hosts || needs_admin_for(&desired) {
         require_admin()?;
     }
     let _transition = lock_transition()?;
-    apply_with_chatgpt_fallback(&desired, apply_apps_locked)
+    let mut pending_reset_hosts = reset_hosts;
+    apply_with_chatgpt_fallback(&desired, |apps| {
+        apply_apps_locked(apps, &mut pending_reset_hosts)
+    })
 }
 
-fn apply_apps_locked(desired: &[PaidApp]) -> Result<(), ApplyError> {
+fn apply_apps_locked(desired: &[PaidApp], reset_hosts: &mut bool) -> Result<(), ApplyError> {
     let previous = crate::paid::active_apps();
     if !previous.is_empty() {
         require_admin().map_err(ApplyError::Other)?;
@@ -3748,6 +3782,30 @@ fn apply_apps_locked(desired: &[PaidApp]) -> Result<(), ApplyError> {
 
     let was_ag = previous.iter().any(|&app| is_windows_antigravity(app));
     let want_ag = desired.iter().any(|&app| is_windows_antigravity(app));
+    if !browser_change && want_ag && (!was_ag || reapply) {
+        if *reset_hosts {
+            match crate::hosts_pin::restore_default_hosts().map_err(ApplyError::Other)? {
+                Some(backup) => {
+                    let msg = format!(
+                        "hosts восстановлен в эталонное состояние (копия: {})",
+                        backup.display()
+                    );
+                    crate::dns_forwarder::log_proxy(&msg);
+                    crate::portable_log::write("paid", &msg);
+                }
+                None => {
+                    let msg = "hosts восстановлен в эталонное состояние";
+                    crate::dns_forwarder::log_proxy(msg);
+                    crate::portable_log::write("paid", msg);
+                }
+            }
+            *reset_hosts = false;
+        } else if let Some(issue) =
+            crate::hosts_pin::inspect_hosts_file().map_err(ApplyError::Other)?
+        {
+            return Err(ApplyError::Other(issue.error_message().into()));
+        }
+    }
     let mut refreshed_wfp_listener = false;
     if next.is_some() {
         if let Some(existing) = policy.as_ref() {

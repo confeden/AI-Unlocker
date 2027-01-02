@@ -4099,6 +4099,8 @@ pub(crate) fn is_blocked_telemetry_host(host: &str) -> bool {
         host,
         crate::settings::telemetry_disable_claude(),
         crate::settings::telemetry_disable_vscode(),
+        crate::settings::telemetry_disable_antigravity(),
+        crate::settings::telemetry_disable_gemini(),
     )
 }
 
@@ -4106,6 +4108,8 @@ pub(crate) fn is_blocked_telemetry_host_with(
     host: &str,
     disable_claude: bool,
     disable_vscode: bool,
+    disable_antigravity: bool,
+    disable_gemini: bool,
 ) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     const ALWAYS_BLOCKED: &[&str] = &[
@@ -4157,6 +4161,19 @@ pub(crate) fn is_blocked_telemetry_host_with(
         "telemetry.business.githubcopilot.com",
         "telemetry.enterprise.githubcopilot.com",
     ];
+    const ANTIGRAVITY_TELEMETRY: &[&str] = &[
+        "play.googleapis.com",
+        "analytics.google.com",
+        "clientmetrics-pa.googleapis.com",
+        "clouderrorreporting.googleapis.com",
+    ];
+    const GEMINI_TELEMETRY: &[&str] = &[
+        "play.googleapis.com",
+        "play.google.com",
+        "analytics.google.com",
+        "clientmetrics-pa.googleapis.com",
+        "clouderrorreporting.googleapis.com",
+    ];
     let suffix_match = |list: &[&str]| {
         list.iter().any(|s| {
             h == *s || (h.len() > s.len() && h.ends_with(s) && h.as_bytes()[h.len() - s.len() - 1] == b'.')
@@ -4171,6 +4188,8 @@ pub(crate) fn is_blocked_telemetry_host_with(
             && !is_mcp_connector
             && (suffix_match(CLAUDE_TELEMETRY) || is_datadog_hyphen))
         || (disable_vscode && suffix_match(VSCODE_TELEMETRY))
+        || (disable_antigravity && suffix_match(ANTIGRAVITY_TELEMETRY))
+        || (disable_gemini && suffix_match(GEMINI_TELEMETRY))
         || h.split('.').any(|label| label == "otel" || label == "otlp")
 }
 
@@ -5682,7 +5701,7 @@ mod tests {
     fn telemetry_mask_matches_o11y_and_otel_only() {
         assert!(is_blocked_telemetry_host("67713089.otel.gitlab-o11y.com"));
         assert!(is_blocked_telemetry_host("GITLAB-O11Y.com."));
-        assert!(is_blocked_telemetry_host_with("o1.ingest.sentry.io", true, false));
+        assert!(is_blocked_telemetry_host_with("o1.ingest.sentry.io", true, false, false, false));
         assert!(is_blocked_telemetry_host("otel.example.org"));
         assert!(!is_blocked_telemetry_host("evilsentry.io"));
         assert!(!is_blocked_telemetry_host("daily-cloudcode-pa.googleapis.com"));
@@ -5714,7 +5733,7 @@ mod tests {
             "sessions.bugsnag.com",
         ] {
             assert!(
-                is_blocked_telemetry_host_with(host, true, false),
+                is_blocked_telemetry_host_with(host, true, false, false, false),
                 "expected {host} blocked when enabled"
             );
         }
@@ -5731,14 +5750,14 @@ mod tests {
             "mcp.sentry.dev",
         ] {
             assert!(
-                !is_blocked_telemetry_host_with(host, true, false),
+                !is_blocked_telemetry_host_with(host, true, false, false, false),
                 "must never block {host}"
             );
         }
-        assert!(!is_blocked_telemetry_host_with("browser-intake-us5-datadoghq.com", false, false));
-        assert!(!is_blocked_telemetry_host_with("http-intake.logs.us5.datadoghq.com", false, false));
-        assert!(!is_blocked_telemetry_host_with("o33249.ingest.us.sentry.io", false, false));
-        assert!(is_blocked_telemetry_host_with("67713089.otel.gitlab-o11y.com", false, false));
+        assert!(!is_blocked_telemetry_host_with("browser-intake-us5-datadoghq.com", false, false, false, false));
+        assert!(!is_blocked_telemetry_host_with("http-intake.logs.us5.datadoghq.com", false, false, false, false));
+        assert!(!is_blocked_telemetry_host_with("o33249.ingest.us.sentry.io", false, false, false, false));
+        assert!(is_blocked_telemetry_host_with("67713089.otel.gitlab-o11y.com", false, false, false, false));
     }
 
     #[test]
@@ -5780,11 +5799,11 @@ mod tests {
             "telemetry.enterprise.githubcopilot.com",
         ] {
             assert!(
-                is_blocked_telemetry_host_with(host, false, true),
+                is_blocked_telemetry_host_with(host, false, true, false, false),
                 "expected {host} blocked when vscode telemetry disabled"
             );
             assert!(
-                !is_blocked_telemetry_host_with(host, false, false),
+                !is_blocked_telemetry_host_with(host, false, false, false, false),
                 "expected {host} allowed when vscode telemetry toggle is off"
             );
         }
@@ -5804,8 +5823,97 @@ mod tests {
             "chatgpt.com",
         ] {
             assert!(
-                !is_blocked_telemetry_host_with(host, true, true),
+                !is_blocked_telemetry_host_with(host, true, true, true, true),
                 "must never block essential host {host}"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_telemetry_hosts_respect_toggle_and_preserve_essential_services() {
+        for host in [
+            "play.googleapis.com",
+            "analytics.google.com",
+            "clientmetrics-pa.googleapis.com",
+            "clouderrorreporting.googleapis.com",
+        ] {
+            assert!(
+                is_blocked_telemetry_host_with(host, false, false, true, false),
+                "expected {host} blocked when antigravity telemetry disabled"
+            );
+            assert!(
+                !is_blocked_telemetry_host_with(host, false, false, false, false),
+                "expected {host} allowed when antigravity telemetry toggle is off"
+            );
+        }
+        assert!(
+            !is_blocked_telemetry_host_with("play.google.com", false, false, true, false),
+            "antigravity toggle must not block play.google.com"
+        );
+        for host in [
+            "clients2.google.com",
+            "update.googleapis.com",
+            "dl.google.com",
+            "tools.google.com",
+            "registry.npmjs.org",
+            "antigravity-hub-auto-updater-974169037036.us-central1.run.app",
+            "antigravity-ide-auto-updater-974169037036.us-central1.run.app",
+            "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "aicode.googleapis.com",
+            "oauth2.googleapis.com",
+            "accounts.google.com",
+            "www.googleapis.com",
+            "storage.googleapis.com",
+            "open-vsx.org",
+        ] {
+            assert!(
+                !is_blocked_telemetry_host_with(host, false, false, true, false),
+                "must never block essential Antigravity host {host}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_telemetry_hosts_respect_toggle_and_preserve_essential_services() {
+        for host in [
+            "play.googleapis.com",
+            "play.google.com",
+            "analytics.google.com",
+            "clientmetrics-pa.googleapis.com",
+            "clouderrorreporting.googleapis.com",
+        ] {
+            assert!(
+                is_blocked_telemetry_host_with(host, false, false, false, true),
+                "expected {host} blocked when gemini telemetry disabled"
+            );
+            assert!(
+                !is_blocked_telemetry_host_with(host, false, false, false, false),
+                "expected {host} allowed when gemini telemetry toggle is off"
+            );
+        }
+        for host in [
+            "clients2.google.com",
+            "update.googleapis.com",
+            "dl.google.com",
+            "tools.google.com",
+            "registry.npmjs.org",
+            "generativelanguage.googleapis.com",
+            "gemini.google.com",
+            "oauth2.googleapis.com",
+            "accounts.google.com",
+            "www.googleapis.com",
+            "waa-pa.clients6.google.com",
+            "aisandbox-pa.googleapis.com",
+            "ogs.google.com",
+            "apis.google.com",
+            "people-pa.clients6.google.com",
+            "peoplestack-pa.clients6.google.com",
+        ] {
+            assert!(
+                !is_blocked_telemetry_host_with(host, false, false, false, true),
+                "must never block essential Gemini host {host}"
             );
         }
     }

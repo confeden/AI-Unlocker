@@ -70,6 +70,8 @@ pub struct Report {
     pub last_ok: Option<Proof>,
     /// The newest PAID gateway refusal or post-CONNECT tunnel drop, without secrets.
     pub last_paid_error: Option<PaidFailure>,
+    /// The newest gate-host timeout or all-routes-failed 502 attribution.
+    pub last_timeout: Option<TimeoutNote>,
     /// Whether gate hosts are answered with the loopback listener's addresses
     /// (`loopback`), i.e. whether every gate connection on the machine is ours
     /// to route, env variable or not.
@@ -153,6 +155,17 @@ pub struct PaidFailure {
     pub summary: String,
 }
 
+/// Safe attribution record for a gate-host request timeout or failed `serve_gate`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimeoutNote {
+    pub at: u64,
+    pub host: String,
+    pub route: String,
+    pub bypassed: bool,
+    pub all_routes_failed: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Episode {
@@ -221,6 +234,7 @@ impl Report {
             && self.last_400 == other.last_400
             && self.last_ok == other.last_ok
             && self.last_paid_error == other.last_paid_error
+            && self.last_timeout == other.last_timeout
             && self.loopback == other.loopback
             && self.tunnel == other.tunnel
             && self.vpn_exit == other.vpn_exit
@@ -434,6 +448,25 @@ pub fn record_paid_error(failure: PaidFailure) {
     });
 }
 
+/// Records attribution for a gate-host timeout or failed `serve_gate`.
+/// Never lets a later `bypassed` note overwrite a recent `all_routes_failed`
+/// note for the same host.
+pub fn record_timeout(note: TimeoutNote) {
+    update(|r| {
+        if note.bypassed {
+            if let Some(prev) = &r.last_timeout {
+                if prev.all_routes_failed
+                    && prev.host.eq_ignore_ascii_case(&note.host)
+                    && note.at.saturating_sub(prev.at) <= 20
+                {
+                    return;
+                }
+            }
+        }
+        r.last_timeout = Some(note);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // The window's side
 // ---------------------------------------------------------------------------
@@ -481,6 +514,8 @@ pub struct View {
     pub direct_blocked_10013: Option<crate::ls_log::Sighting>,
     /// Third-party local endpoint/proxy on port 8047 inside `RECENT`.
     pub third_party_8047: Option<crate::ls_log::Sighting>,
+    /// Gate-host request timeout (`context deadline exceeded`, etc.) inside `RECENT`.
+    pub gate_timeout: Option<crate::ls_log::GateTimeout>,
     /// The relay's record, or `None` when there is none or it has gone stale.
     pub relay: Option<Report>,
     /// Whether this window reaches the internet, asked only while the relay is
@@ -544,6 +579,8 @@ pub fn classify_forwarder_line(raw: &str) -> Option<(crate::ops::Level, String)>
         || trimmed.contains("блокировка WFP 10013")
         || trimmed.contains("требуют перезапуска")
         || trimmed.contains("изменился (")
+        || trimmed.contains("таймаут запроса к ")
+        || trimmed.contains("502 — ни один маршрут не открылся")
     {
         crate::ops::Level::Warn
     } else if trimmed.contains("модель ответила") {
@@ -684,6 +721,7 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
     let mut account_location: Option<(crate::ls_log::Sighting, Instant)> = None;
     let mut direct_blocked_10013: Option<(crate::ls_log::Sighting, Instant)> = None;
     let mut third_party_8047: Option<(crate::ls_log::Sighting, Instant)> = None;
+    let mut gate_timeout: Option<(crate::ls_log::GateTimeout, Instant)> = None;
     // The first tick scans whatever is already there: a user who hits the gate
     // and *then* opens this window is the case this whole path exists for.
     let mut scan = true;
@@ -749,6 +787,7 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
                 .map(|s| (s, at))
                 .or(direct_blocked_10013);
             third_party_8047 = h.third_party_8047.map(|s| (s, at)).or(third_party_8047);
+            gate_timeout = h.gate_timeout.map(|t| (t, at)).or(gate_timeout);
         }
 
         let view_answered = answered.and_then(|(s, at)| {
@@ -805,6 +844,10 @@ fn watch(tx: Sender<Signal>, wake: Box<dyn Fn() + Send>) {
             third_party_8047: third_party_8047.and_then(|(s, at)| {
                 let ago = s.ago + at.elapsed();
                 (ago <= RECENT).then_some(crate::ls_log::Sighting { ago, ..s })
+            }),
+            gate_timeout: gate_timeout.as_ref().and_then(|(t, at)| {
+                let ago = t.ago + at.elapsed();
+                (ago <= RECENT).then(|| crate::ls_log::GateTimeout { ago, ..t.clone() })
             }),
             relay: read().filter(|r| !r.is_stale()),
             net_ok: None,
@@ -885,6 +928,12 @@ fn worth_sending(fresh: &View, shown: &View) -> bool {
         }
         (a, b) => a.is_some() != b.is_some(),
     };
+    let gate_timeout_changed = match (&fresh.gate_timeout, &shown.gate_timeout) {
+        (Some(a), Some(b)) => {
+            a.count != b.count || a.ago < b.ago || a.host != b.host || a.via_proxy != b.via_proxy
+        }
+        (a, b) => a.is_some() != b.is_some(),
+    };
     newer(fresh.seen, shown.seen)
         || newer(fresh.answered, shown.answered)
         || (fresh.answered.is_some() && fresh.answered_stamp != shown.answered_stamp)
@@ -896,6 +945,7 @@ fn worth_sending(fresh: &View, shown: &View) -> bool {
         || newer(fresh.third_party_8047, shown.third_party_8047)
         || verify_changed
         || overload_changed
+        || gate_timeout_changed
 }
 
 #[cfg(test)]
@@ -927,6 +977,7 @@ mod tests {
             account_location: None,
             direct_blocked_10013: None,
             third_party_8047: None,
+            gate_timeout: None,
             relay: None,
             net_ok: None,
         };
@@ -1038,6 +1089,7 @@ mod tests {
             account_location: None,
             direct_blocked_10013: None,
             third_party_8047: None,
+            gate_timeout: None,
             relay: Some(base),
             net_ok: None,
         };
@@ -1181,5 +1233,57 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].0, crate::ops::Level::Err);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeout_note_and_gate_timeout_change_detection() {
+        let parsed: TimeoutNote = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, TimeoutNote::default());
+
+        let base = View::default();
+        let with_timeout = View {
+            gate_timeout: Some(crate::ls_log::GateTimeout {
+                ago: Duration::from_secs(20),
+                count: 1,
+                host: "daily-cloudcode-pa.googleapis.com".into(),
+                via_proxy: false,
+            }),
+            ..base.clone()
+        };
+        assert!(worth_sending(&with_timeout, &base));
+        let aged = View {
+            gate_timeout: Some(crate::ls_log::GateTimeout {
+                ago: Duration::from_secs(23),
+                count: 1,
+                host: "daily-cloudcode-pa.googleapis.com".into(),
+                via_proxy: false,
+            }),
+            ..base.clone()
+        };
+        assert!(!worth_sending(&aged, &with_timeout));
+        let bumped = View {
+            gate_timeout: Some(crate::ls_log::GateTimeout {
+                ago: Duration::from_secs(23),
+                count: 2,
+                host: "daily-cloudcode-pa.googleapis.com".into(),
+                via_proxy: false,
+            }),
+            ..base
+        };
+        assert!(worth_sending(&bumped, &with_timeout));
+        assert_eq!(
+            classify_forwarder_line(
+                "12:00:00 proxy        таймаут запроса к daily-cloudcode-pa.googleapis.com (маршрут «напрямую», x1)"
+            )
+            .map(|(l, _)| l),
+            Some(crate::ops::Level::Warn)
+        );
+        assert_eq!(
+            classify_forwarder_line(
+                "12:00:00 proxy        gate daily-cloudcode-pa.googleapis.com: 502 — ни один маршрут не открылся"
+            )
+            .map(|(l, _)| l),
+            Some(crate::ops::Level::Warn)
+        );
     }
 }

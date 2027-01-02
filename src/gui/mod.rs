@@ -33,6 +33,7 @@ use crate::update::{self, ReleaseInfo};
 
 pub const TELEGRAM_GROUP_URL: &str = "https://t.me/nova_txt";
 pub const TELEGRAM_KEYS_URL: &str = "https://t.me/nova_txt/69864";
+pub const TELEGRAM_KEYS_TG_URL: &str = "tg://resolve?domain=nova_txt&post=69864";
 pub const DONATE_URL: &str = "https://nova.gratis/donate/";
 
 const WIN_W: f32 = 940.0;
@@ -120,6 +121,8 @@ pub struct App {
     paid_linux_direct_net: bool,
     telemetry_disable_claude: bool,
     telemetry_disable_vscode: bool,
+    telemetry_disable_antigravity: bool,
+    telemetry_disable_gemini: bool,
     last_icon_dark: Option<bool>,
 }
 
@@ -187,7 +190,9 @@ impl App {
             log: Vec::new(),
             log_all_selected: false,
             busy: None,
-            main_view: main_view::ViewState::default(),
+            main_view: main_view::ViewState::with_controls_expanded(
+                settings.overview_controls_expanded,
+            ),
             own_proxy_input: settings.own_proxy.clone(),
             custom_dns_input: settings.custom_dns.clone(),
             paid_direct_bypass_input: settings.paid_direct_bypass.clone(),
@@ -208,6 +213,8 @@ impl App {
             paid_linux_direct_net: settings.paid_linux_direct_net,
             telemetry_disable_claude: settings.telemetry_disable_claude,
             telemetry_disable_vscode: settings.telemetry_disable_vscode,
+            telemetry_disable_antigravity: settings.telemetry_disable_antigravity,
+            telemetry_disable_gemini: settings.telemetry_disable_gemini,
             last_icon_dark: None,
         }
     }
@@ -246,6 +253,23 @@ impl App {
                 crate::utils::relaunch_elevated()
             };
             if elevated {
+                self.tray.shutdown();
+                std::process::exit(0);
+            }
+        }
+    }
+
+    /// Re-launches elevated and automatically triggers `EnableAll` on startup so
+    /// first-time users do not have to click twice across a UAC restart.
+    fn request_elevation_with_enable_all(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            let params = if update::started_after_install() {
+                format!("{} {}", update::UPDATED_FLAG, ops::ENABLE_ALL_FLAG)
+            } else {
+                ops::ENABLE_ALL_FLAG.to_string()
+            };
+            if crate::utils::relaunch_elevated_with(&params) {
                 self.tray.shutdown();
                 std::process::exit(0);
             }
@@ -342,6 +366,8 @@ impl App {
                     self.paid_linux_direct_net = status.paid_linux_direct_net;
                     self.telemetry_disable_claude = status.telemetry_disable_claude;
                     self.telemetry_disable_vscode = status.telemetry_disable_vscode;
+                    self.telemetry_disable_antigravity = status.telemetry_disable_antigravity;
+                    self.telemetry_disable_gemini = status.telemetry_disable_gemini;
                     if self.paid_direct_bypass_input.is_empty()
                         && !status.paid_direct_bypass.is_empty()
                     {

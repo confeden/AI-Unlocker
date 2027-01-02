@@ -630,6 +630,14 @@ mod tests {
             "www.flowmusic.google",
             "notebook.google.com",
             "notebooklm.google.com",
+            "developers.openai.com",
+            "learn.chatgpt.com",
+            "platform.openai.com",
+            "cookbook.openai.com",
+            "platform.claude.com",
+            "console.anthropic.com",
+            "docs.claude.com",
+            "docs.anthropic.com",
         ] {
             assert!(pages.contains(&json!(format!("https://{host}/*"))));
         }

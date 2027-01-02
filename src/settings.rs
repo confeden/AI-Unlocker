@@ -202,6 +202,27 @@ pub struct Settings {
     /// One-time settlement state for `telemetry_disable_vscode`.
     #[serde(default)]
     pub telemetry_vscode_init: TelemetryInit,
+
+    /// Family "Отключить телеметрию": Antigravity (Desktop, IDE, CLI, VS Code extension).
+    #[serde(default)]
+    pub telemetry_disable_antigravity: bool,
+
+    /// One-time settlement state for `telemetry_disable_antigravity`.
+    #[serde(default)]
+    pub telemetry_antigravity_init: TelemetryInit,
+
+    /// Family "Отключить телеметрию": Gemini (Desktop, CLI, Gemini Code Assist extension).
+    #[serde(default)]
+    pub telemetry_disable_gemini: bool,
+
+    /// One-time settlement state for `telemetry_disable_gemini`.
+    #[serde(default)]
+    pub telemetry_gemini_init: TelemetryInit,
+
+    /// Whether the lower-level component switches on Overview are expanded.
+    /// Defaults to false so first-time users see a calm, focused Overview.
+    #[serde(default)]
+    pub overview_controls_expanded: bool,
 }
 
 impl Default for Settings {
@@ -237,6 +258,11 @@ impl Default for Settings {
             telemetry_claude_init: TelemetryInit::Unsettled,
             telemetry_disable_vscode: false,
             telemetry_vscode_init: TelemetryInit::Unsettled,
+            telemetry_disable_antigravity: false,
+            telemetry_antigravity_init: TelemetryInit::Unsettled,
+            telemetry_disable_gemini: false,
+            telemetry_gemini_init: TelemetryInit::Unsettled,
+            overview_controls_expanded: false,
         }
     }
 }
@@ -327,6 +353,18 @@ impl Settings {
             && !self.telemetry_disable_vscode
             && self.telemetry_vscode_init == TelemetryInit::AbsentAtInit
     }
+
+    pub fn should_offer_antigravity_telemetry(&self, antigravity_installed: bool) -> bool {
+        antigravity_installed
+            && !self.telemetry_disable_antigravity
+            && self.telemetry_antigravity_init == TelemetryInit::AbsentAtInit
+    }
+
+    pub fn should_offer_gemini_telemetry(&self, gemini_installed: bool) -> bool {
+        gemini_installed
+            && !self.telemetry_disable_gemini
+            && self.telemetry_gemini_init == TelemetryInit::AbsentAtInit
+    }
 }
 
 /// What reading the file found. Missing and broken are told apart because they
@@ -376,6 +414,16 @@ fn parse(text: &str) -> Option<Settings> {
         .get("telemetry_disable_vscode")
         .and_then(|v| v.as_bool())
         == Some(false);
+    let ag_tel_init_missing = value.get("telemetry_antigravity_init").is_none();
+    let ag_tel_explicit_off = value
+        .get("telemetry_disable_antigravity")
+        .and_then(|v| v.as_bool())
+        == Some(false);
+    let gemini_tel_init_missing = value.get("telemetry_gemini_init").is_none();
+    let gemini_tel_explicit_off = value
+        .get("telemetry_disable_gemini")
+        .and_then(|v| v.as_bool())
+        == Some(false);
     let mut s: Settings = serde_json::from_value(value).ok()?;
     if unrecorded {
         s.patch_declined = !s.client_patch;
@@ -389,6 +437,12 @@ fn parse(text: &str) -> Option<Settings> {
     }
     if vscode_tel_init_missing && vscode_tel_explicit_off {
         s.telemetry_vscode_init = TelemetryInit::Settled;
+    }
+    if ag_tel_init_missing && ag_tel_explicit_off {
+        s.telemetry_antigravity_init = TelemetryInit::Settled;
+    }
+    if gemini_tel_init_missing && gemini_tel_explicit_off {
+        s.telemetry_gemini_init = TelemetryInit::Settled;
     }
     Some(s)
 }
@@ -612,6 +666,14 @@ pub fn telemetry_disable_claude() -> bool {
 
 pub fn telemetry_disable_vscode() -> bool {
     cached().telemetry_disable_vscode
+}
+
+pub fn telemetry_disable_antigravity() -> bool {
+    cached().telemetry_disable_antigravity
+}
+
+pub fn telemetry_disable_gemini() -> bool {
+    cached().telemetry_disable_gemini
 }
 
 
@@ -880,5 +942,89 @@ mod tests {
         let parsed = parse(&json).unwrap();
         assert!(parsed.telemetry_disable_vscode);
         assert_eq!(parsed.telemetry_vscode_init, TelemetryInit::Settled);
+    }
+
+    #[test]
+    fn telemetry_disable_antigravity_settles_and_round_trips() {
+        let def = Settings::default();
+        assert!(!def.telemetry_disable_antigravity);
+        assert_eq!(def.telemetry_antigravity_init, TelemetryInit::Unsettled);
+
+        let legacy = parse(r#"{"dns": true}"#).unwrap();
+        assert!(!legacy.telemetry_disable_antigravity);
+        assert_eq!(legacy.telemetry_antigravity_init, TelemetryInit::Unsettled);
+
+        let legacy_off = parse(r#"{"telemetry_disable_antigravity": false}"#).unwrap();
+        assert!(!legacy_off.telemetry_disable_antigravity);
+        assert_eq!(legacy_off.telemetry_antigravity_init, TelemetryInit::Settled);
+        assert!(!legacy_off.should_offer_antigravity_telemetry(true));
+
+        let absent = Settings {
+            telemetry_disable_antigravity: false,
+            telemetry_antigravity_init: TelemetryInit::AbsentAtInit,
+            ..Settings::default()
+        };
+        assert!(!absent.should_offer_antigravity_telemetry(false));
+        assert!(absent.should_offer_antigravity_telemetry(true));
+
+        let settled = Settings {
+            telemetry_disable_antigravity: false,
+            telemetry_antigravity_init: TelemetryInit::Settled,
+            ..Settings::default()
+        };
+        assert!(!settled.should_offer_antigravity_telemetry(true));
+
+        let enabled = Settings {
+            telemetry_disable_antigravity: true,
+            telemetry_antigravity_init: TelemetryInit::Settled,
+            ..Settings::default()
+        };
+        assert!(!enabled.should_offer_antigravity_telemetry(true));
+        let json = serde_json::to_string(&enabled).unwrap();
+        let parsed = parse(&json).unwrap();
+        assert!(parsed.telemetry_disable_antigravity);
+        assert_eq!(parsed.telemetry_antigravity_init, TelemetryInit::Settled);
+    }
+
+    #[test]
+    fn telemetry_disable_gemini_settles_and_round_trips() {
+        let def = Settings::default();
+        assert!(!def.telemetry_disable_gemini);
+        assert_eq!(def.telemetry_gemini_init, TelemetryInit::Unsettled);
+
+        let legacy = parse(r#"{"dns": true}"#).unwrap();
+        assert!(!legacy.telemetry_disable_gemini);
+        assert_eq!(legacy.telemetry_gemini_init, TelemetryInit::Unsettled);
+
+        let legacy_off = parse(r#"{"telemetry_disable_gemini": false}"#).unwrap();
+        assert!(!legacy_off.telemetry_disable_gemini);
+        assert_eq!(legacy_off.telemetry_gemini_init, TelemetryInit::Settled);
+        assert!(!legacy_off.should_offer_gemini_telemetry(true));
+
+        let absent = Settings {
+            telemetry_disable_gemini: false,
+            telemetry_gemini_init: TelemetryInit::AbsentAtInit,
+            ..Settings::default()
+        };
+        assert!(!absent.should_offer_gemini_telemetry(false));
+        assert!(absent.should_offer_gemini_telemetry(true));
+
+        let settled = Settings {
+            telemetry_disable_gemini: false,
+            telemetry_gemini_init: TelemetryInit::Settled,
+            ..Settings::default()
+        };
+        assert!(!settled.should_offer_gemini_telemetry(true));
+
+        let enabled = Settings {
+            telemetry_disable_gemini: true,
+            telemetry_gemini_init: TelemetryInit::Settled,
+            ..Settings::default()
+        };
+        assert!(!enabled.should_offer_gemini_telemetry(true));
+        let json = serde_json::to_string(&enabled).unwrap();
+        let parsed = parse(&json).unwrap();
+        assert!(parsed.telemetry_disable_gemini);
+        assert_eq!(parsed.telemetry_gemini_init, TelemetryInit::Settled);
     }
 }

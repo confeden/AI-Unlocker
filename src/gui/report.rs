@@ -126,6 +126,16 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
             u.count
         );
     }
+    if let Some(t) = &view.gate_timeout {
+        let via = if t.via_proxy { " через прокси" } else { "" };
+        let _ = writeln!(
+            out,
+            "Таймаут запроса к {} (context deadline exceeded{via}): {}, строк за 10 мин: {}",
+            t.host,
+            super::status::ago_text(t.ago),
+            t.count
+        );
+    }
     if let Some(t) = &view.third_party_8047 {
         let _ = writeln!(
             out,
@@ -248,6 +258,12 @@ fn status_part(out: &mut String, s: &Status) {
         let _ = writeln!(
             out,
             "Antigravity 2.0 WSL-режим: {distro} (трафик идёт мимо Windows-обхода)"
+        );
+    }
+    if s.foreign_hosts_gate {
+        let _ = writeln!(
+            out,
+            "В hosts есть сторонние записи для гейт-хостов Google: да"
         );
     }
     #[cfg(windows)]
@@ -373,6 +389,21 @@ fn relay_part(out: &mut String, r: &Report) {
             err.reason,
             err.conn_id,
             err.summary
+        );
+    }
+    if let Some(t) = &r.last_timeout {
+        let where_text = if t.all_routes_failed {
+            "ни один маршрут не открылся".to_string()
+        } else if t.bypassed {
+            "мимо обхода".to_string()
+        } else {
+            format!("маршрут: {}", non_empty(&t.route))
+        };
+        let _ = writeln!(
+            out,
+            "Последний таймаут запроса, который видела служба: {} с назад, host={}, {where_text}",
+            crate::gate::now_unix().saturating_sub(t.at),
+            t.host
         );
     }
     if let Some(e) = &r.last_400 {
@@ -621,5 +652,39 @@ mod tests {
     fn the_configured_proxy_is_masked_anywhere() {
         let got = mask("что-то про 127.0.0.1:1371 и дальше", Some("127.0.0.1:1371"));
         assert_eq!(got, "что-то про <ваш прокси> и дальше");
+    }
+
+    #[test]
+    fn report_includes_gate_timeout_and_relay_timeout_note() {
+        let view = crate::gate::View {
+            gate_timeout: Some(crate::ls_log::GateTimeout {
+                ago: std::time::Duration::from_secs(30),
+                count: 2,
+                host: "daily-cloudcode-pa.googleapis.com".into(),
+                via_proxy: true,
+            }),
+            ..crate::gate::View::default()
+        };
+        let text = super::build(None, &view);
+        assert!(
+            text.contains(
+                "Таймаут запроса к daily-cloudcode-pa.googleapis.com (context deadline exceeded через прокси): 30 секунд назад, строк за 10 мин: 2"
+            ),
+            "{text}"
+        );
+        let relay = crate::gate::Report {
+            at: crate::gate::now_unix(),
+            last_timeout: Some(crate::gate::TimeoutNote {
+                at: crate::gate::now_unix(),
+                host: "daily-cloudcode-pa.googleapis.com".into(),
+                route: String::new(),
+                bypassed: false,
+                all_routes_failed: true,
+            }),
+            ..Default::default()
+        };
+        let mut rtext = String::new();
+        super::relay_part(&mut rtext, &relay);
+        assert!(rtext.contains("ни один маршрут не открылся"), "{rtext}");
     }
 }

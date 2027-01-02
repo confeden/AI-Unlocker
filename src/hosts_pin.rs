@@ -18,6 +18,111 @@ use std::path::{Path, PathBuf};
 const BEGIN: &str = "# AG_UNLOCKER_HOSTS_BEGIN";
 const END: &str = "# AG_UNLOCKER_HOSTS_END";
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const STOCK_HOSTS: &str = "\
+# Copyright (c) 1993-2009 Microsoft Corp.\r\n\
+#\r\n\
+# This is a sample HOSTS file used by Microsoft TCP/IP for Windows.\r\n\
+#\r\n\
+# This file contains the mappings of IP addresses to host names. Each\r\n\
+# entry should be kept on an individual line. The IP address should\r\n\
+# be placed in the first column followed by the corresponding host name.\r\n\
+# The IP address and the host name should be separated by at least one\r\n\
+# space.\r\n\
+#\r\n\
+# Additionally, comments (such as these) may be inserted on individual\r\n\
+# lines or following the machine name denoted by a '#' symbol.\r\n\
+#\r\n\
+# For example:\r\n\
+#\r\n\
+#      102.54.94.97     rhino.example.com          # source server\r\n\
+#       38.25.63.10     x.example.com              # x client host\r\n\
+\r\n\
+# localhost name resolution is handled within DNS itself.\r\n\
+#\t127.0.0.1       localhost\r\n\
+#\t::1             localhost\r\n";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostsIssue {
+    NulBytes,
+    ControlGarbage,
+    InvalidUtf16,
+}
+
+impl HostsIssue {
+    pub fn error_message(self) -> &'static str {
+        match self {
+            Self::NulBytes => "hosts: файл содержит нулевые байты, изменение отменено",
+            Self::ControlGarbage => {
+                "hosts: файл повреждён (содержит мусорные символы), изменение отменено"
+            }
+            Self::InvalidUtf16 => "hosts: неподдерживаемая кодировка файла (UTF-16)",
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn issue_from_error(msg: &str) -> Option<Self> {
+        if msg.contains(Self::NulBytes.error_message()) {
+            Some(Self::NulBytes)
+        } else if msg.contains(Self::ControlGarbage.error_message()) {
+            Some(Self::ControlGarbage)
+        } else if msg.contains(Self::InvalidUtf16.error_message()) {
+            Some(Self::InvalidUtf16)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn issue_from_error(msg: &str) -> Option<HostsIssue> {
+    HostsIssue::issue_from_error(msg)
+}
+
+fn is_control_garbage_byte(b: u8) -> bool {
+    (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7F
+}
+
+fn check_decoded_text(text: &str) -> Option<HostsIssue> {
+    if text.contains('\0') {
+        return Some(HostsIssue::NulBytes);
+    }
+    if text
+        .chars()
+        .any(|c| ((c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{7f}')
+    {
+        return Some(HostsIssue::ControlGarbage);
+    }
+    None
+}
+
+pub fn detect_corruption(raw: &[u8]) -> Option<HostsIssue> {
+    let (payload, from_bytes): (&[u8], fn([u8; 2]) -> u16) = if raw.starts_with(&[0xFF, 0xFE]) {
+        (&raw[2..], u16::from_le_bytes)
+    } else if raw.starts_with(&[0xFE, 0xFF]) {
+        (&raw[2..], u16::from_be_bytes)
+    } else {
+        if raw.contains(&0) {
+            return Some(HostsIssue::NulBytes);
+        }
+        if raw.iter().copied().any(is_control_garbage_byte) {
+            return Some(HostsIssue::ControlGarbage);
+        }
+        return None;
+    };
+    if payload.len() % 2 != 0 {
+        return Some(HostsIssue::InvalidUtf16);
+    }
+    let units: Vec<u16> = payload
+        .chunks_exact(2)
+        .map(|c| from_bytes([c[0], c[1]]))
+        .collect();
+    let Ok(text) = String::from_utf16(&units) else {
+        return Some(HostsIssue::InvalidUtf16);
+    };
+    check_decoded_text(&text)
+}
+
 pub fn hosts_path() -> PathBuf {
     let root = env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     PathBuf::from(root)
@@ -93,14 +198,17 @@ fn update_utf16_with_bom(
 ) -> Result<Vec<u8>, String> {
     let payload = &raw[2..];
     if payload.len() % 2 != 0 {
-        return Err("hosts: неподдерживаемая кодировка файла (UTF-16)".to_string());
+        return Err(HostsIssue::InvalidUtf16.error_message().to_string());
     }
     let units: Vec<u16> = payload
         .chunks_exact(2)
         .map(|c| from_bytes([c[0], c[1]]))
         .collect();
     let text = String::from_utf16(&units)
-        .map_err(|_| "hosts: неподдерживаемая кодировка файла (UTF-16)".to_string())?;
+        .map_err(|_| HostsIssue::InvalidUtf16.error_message().to_string())?;
+    if let Some(issue) = check_decoded_text(&text) {
+        return Err(issue.error_message().to_string());
+    }
     let updated_bytes = replace_block_bytes(text.as_bytes(), block.map(str::as_bytes));
     let updated = String::from_utf8(updated_bytes)
         .map_err(|_| "hosts: внутренняя ошибка кодировки UTF-8".to_string())?;
@@ -134,10 +242,82 @@ fn update_hosts_bytes(raw: &[u8], block: Option<&str>) -> Result<Vec<u8>, String
             block,
         );
     }
-    if raw.contains(&0) {
-        return Err("hosts: файл содержит нулевые байты, изменение отменено".to_string());
+    if let Some(issue) = detect_corruption(raw) {
+        return Err(issue.error_message().to_string());
     }
     Ok(replace_block_bytes(raw, block.map(str::as_bytes)))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn inspect_hosts_at(path: &Path) -> Result<Option<HostsIssue>, String> {
+    let existing = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err("hosts: требуются права администратора".to_string());
+        }
+        Err(e) => return Err(format!("hosts: не удалось прочитать файл ({})", e)),
+    };
+    Ok(detect_corruption(&existing))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn inspect_hosts_file() -> Result<Option<HostsIssue>, String> {
+    inspect_hosts_at(&hosts_path())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn backup_path_for(path: &Path) -> Option<PathBuf> {
+    let mut name = path.file_name()?.to_os_string();
+    name.push(".ag-unlocker.bak");
+    Some(path.with_file_name(name))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn restore_default_hosts_at(path: &Path) -> Result<Option<PathBuf>, String> {
+    let mut backup = None;
+    if path.exists() {
+        if let Some(bak_path) = backup_path_for(path) {
+            if let Ok(meta) = fs::metadata(&bak_path) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&bak_path, perms);
+                }
+            }
+            if fs::copy(path, &bak_path).is_ok() {
+                backup = Some(bak_path);
+            }
+        }
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+    }
+    let write_res = match fs::write(path, STOCK_HOSTS.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && backup.is_some() => {
+            let _ = fs::remove_file(path);
+            fs::write(path, STOCK_HOSTS.as_bytes())
+        }
+        Err(e) => Err(e),
+    };
+    write_res.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            "hosts: требуются права администратора".to_string()
+        } else {
+            format!("hosts: {}", e)
+        }
+    })?;
+    Ok(backup)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn restore_default_hosts() -> Result<Option<PathBuf>, String> {
+    restore_default_hosts_at(&hosts_path())
 }
 
 fn rewrite_at(path: &Path, block: Option<&str>) -> Result<(), String> {
@@ -175,6 +355,92 @@ pub fn write_entries(entries: &[(String, Ipv4Addr)]) -> Result<(), String> {
 
 pub fn remove_entries() -> Result<(), String> {
     rewrite(None)
+}
+
+pub fn foreign_gate_hosts() -> Vec<String> {
+    #[cfg(windows)]
+    let path = hosts_path();
+    #[cfg(not(windows))]
+    let path = PathBuf::from("/etc/hosts");
+    match fs::read(&path) {
+        Ok(raw) => foreign_gate_hosts_in(&raw),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn foreign_gate_hosts_in(raw: &[u8]) -> Vec<String> {
+    let decoded: Vec<u8>;
+    let bytes = if raw.starts_with(&[0xFF, 0xFE]) {
+        let payload = &raw[2..];
+        if payload.len() % 2 != 0 {
+            return Vec::new();
+        }
+        let units: Vec<u16> = payload
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let Ok(text) = String::from_utf16(&units) else {
+            return Vec::new();
+        };
+        decoded = text.into_bytes();
+        &decoded
+    } else if raw.starts_with(&[0xFE, 0xFF]) {
+        let payload = &raw[2..];
+        if payload.len() % 2 != 0 {
+            return Vec::new();
+        }
+        let units: Vec<u16> = payload
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        let Ok(text) = String::from_utf16(&units) else {
+            return Vec::new();
+        };
+        decoded = text.into_bytes();
+        &decoded
+    } else if raw.contains(&0) {
+        return Vec::new();
+    } else {
+        raw
+    };
+
+    let mut found = Vec::new();
+    let mut inside = false;
+    for line in bytes.split(|&b| b == b'\n') {
+        let start = line
+            .iter()
+            .position(|b| !matches!(b, b' ' | b'\t'))
+            .unwrap_or(line.len());
+        let trimmed = &line[start..];
+        if trimmed.starts_with(BEGIN.as_bytes()) {
+            inside = true;
+            continue;
+        }
+        if inside {
+            if trimmed.starts_with(END.as_bytes()) {
+                inside = false;
+            }
+            continue;
+        }
+        let active = match line.iter().position(|&b| b == b'#') {
+            Some(pos) => &line[..pos],
+            None => line,
+        };
+        let text = String::from_utf8_lossy(active);
+        let mut tokens = text.split_ascii_whitespace();
+        if tokens.next().is_none() {
+            continue;
+        }
+        for tok in tokens {
+            let host = tok.trim_end_matches('.').to_ascii_lowercase();
+            if crate::proxy::is_gate_host(&host) {
+                found.push(host);
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
 }
 
 #[cfg(test)]
@@ -314,5 +580,137 @@ mod tests {
         let _ = fs::remove_file(&path);
         rewrite_at(&path, None).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn detect_corruption_accepts_valid_encodings_and_flags_garbage() {
+        assert_eq!(detect_corruption(STOCK_HOSTS.as_bytes()), None);
+        assert_eq!(detect_corruption("# комментарий\r\n127.0.0.1 localhost\r\n".as_bytes()), None);
+        // UTF-8 BOM
+        assert_eq!(detect_corruption(b"\xEF\xBB\xBF127.0.0.1 localhost\r\n"), None);
+        // CP1251 Cyrillic comments
+        let cp1251: Vec<u8> = [
+            b"# ".as_slice(),
+            &[0xEA, 0xEE, 0xEC, 0xEC, 0xE5, 0xED, 0xF2, 0xE0, 0xF0, 0xE8, 0xE9],
+            b"\r\n127.0.0.1 localhost\r\n".as_slice(),
+        ]
+        .concat();
+        assert_eq!(detect_corruption(&cp1251), None);
+        // Valid UTF-16LE and UTF-16BE with BOM
+        let mut utf16le = vec![0xFF, 0xFE];
+        for unit in "127.0.0.1 localhost\r\n".encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(detect_corruption(&utf16le), None);
+        let mut utf16be = vec![0xFE, 0xFF];
+        for unit in "127.0.0.1 localhost\r\n".encode_utf16() {
+            utf16be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(detect_corruption(&utf16be), None);
+
+        // NUL without BOM
+        assert_eq!(detect_corruption(b"127.0.0.1\x00localhost"), Some(HostsIssue::NulBytes));
+        // NUL inside valid UTF-16LE
+        let mut utf16le_nul = vec![0xFF, 0xFE];
+        for unit in "127.0.0.1\0".encode_utf16() {
+            utf16le_nul.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(detect_corruption(&utf16le_nul), Some(HostsIssue::NulBytes));
+        // Control garbage bytes
+        assert_eq!(detect_corruption(b"127.0.0.1\x01localhost"), Some(HostsIssue::ControlGarbage));
+        assert_eq!(detect_corruption(b"\x07garbage"), Some(HostsIssue::ControlGarbage));
+        assert_eq!(detect_corruption(b"127.0.0.1\x7F"), Some(HostsIssue::ControlGarbage));
+        // Truncated UTF-16
+        assert_eq!(detect_corruption(&[0xFF, 0xFE, b'1']), Some(HostsIssue::InvalidUtf16));
+        // Lone UTF-16 surrogate
+        assert_eq!(detect_corruption(&[0xFF, 0xFE, 0x00, 0xD8]), Some(HostsIssue::InvalidUtf16));
+    }
+
+    #[test]
+    fn issue_from_error_matches_all_variants_and_joined_messages() {
+        for issue in [
+            HostsIssue::NulBytes,
+            HostsIssue::ControlGarbage,
+            HostsIssue::InvalidUtf16,
+        ] {
+            let msg = issue.error_message();
+            assert_eq!(issue_from_error(msg), Some(issue));
+            let joined = format!("{msg}; extra error");
+            assert_eq!(issue_from_error(&joined), Some(issue));
+        }
+        assert_eq!(issue_from_error("hosts: требуются права администратора"), None);
+    }
+
+    #[test]
+    fn restore_default_hosts_backs_up_readonly_corrupted_file_and_repairs_it() {
+        let path = temp_hosts_path("restore_readonly");
+        let bak_path = backup_path_for(&path).unwrap();
+        for p in [&path, &bak_path] {
+            if let Ok(meta) = fs::metadata(p) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(p, perms);
+                }
+            }
+            let _ = fs::remove_file(p);
+        }
+
+        let corrupted = b"\x00\x01\x02garbage";
+        fs::write(&path, corrupted).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+
+        assert_eq!(inspect_hosts_at(&path).unwrap(), Some(HostsIssue::NulBytes));
+
+        let backup = restore_default_hosts_at(&path).unwrap();
+        assert_eq!(backup.as_deref(), Some(bak_path.as_path()));
+        assert_eq!(fs::read(&bak_path).unwrap(), corrupted);
+        assert_eq!(fs::read_to_string(&path).unwrap(), STOCK_HOSTS);
+        assert_eq!(inspect_hosts_at(&path).unwrap(), None);
+
+        let block = render_block(&entries());
+        rewrite_at(&path, Some(&block)).unwrap();
+        rewrite_at(&path, None).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), STOCK_HOSTS);
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&bak_path);
+    }
+
+    #[test]
+    fn foreign_gate_hosts_detects_entries_outside_markers() {
+        let data = format!(
+            "127.0.0.1 localhost\r\n\
+             # 1.2.3.4 daily-cloudcode-pa.googleapis.com\r\n\
+             1.2.3.4 DAILY-CLOUDCODE-PA.GOOGLEAPIS.COM. # inline comment\r\n\
+             5.6.7.8 unrelated.example.com aicode.googleapis.com\r\n\
+             {BEGIN} x y\r\n\
+             9.9.9.9 cloudcode-pa.googleapis.com\r\n\
+             {END}\r\n"
+        );
+        assert_eq!(
+            foreign_gate_hosts_in(data.as_bytes()),
+            vec![
+                "aicode.googleapis.com".to_string(),
+                "daily-cloudcode-pa.googleapis.com".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn foreign_gate_hosts_handles_utf16le_bom_and_ignores_nul_without_bom() {
+        let text = "1.2.3.4 cloudcode-pa.googleapis.com\r\n";
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            foreign_gate_hosts_in(&utf16),
+            vec!["cloudcode-pa.googleapis.com".to_string()]
+        );
+        let bomless = b"1\x00.\x002\x00.\x003\x00.\x004\x00 \x00c\x00l\x00o\x00u\x00d\x00c\x00o\x00d\x00e\x00-\x00p\x00a\x00.\x00g\x00o\x00o\x00g\x00l\x00e\x00a\x00p\x00i\x00s\x00.\x00c\x00o\x00m\x00";
+        assert!(foreign_gate_hosts_in(bomless).is_empty());
     }
 }

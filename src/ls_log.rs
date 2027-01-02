@@ -204,6 +204,10 @@ pub struct Tally {
     pub drops: usize,
     pub dropped_ago: Option<Duration>,
     pub dropped_host: Option<String>,
+    /// Gate-host request timeouts (`context deadline exceeded`, etc.), and the newest.
+    pub timeouts: usize,
+    pub timeout_ago: Option<Duration>,
+    pub timeout_host: Option<String>,
     /// Direct socket attempts blocked by Windows WFP (error 10013 / WSAEACCES).
     pub direct_blocked_10013: usize,
     pub direct_blocked_ago: Option<Duration>,
@@ -218,6 +222,7 @@ impl Tally {
             && self.account_location == 0
             && self.answers == 0
             && self.drops == 0
+            && self.timeouts == 0
             && self.direct_blocked_10013 == 0
             && self.third_party_8047 == 0
     }
@@ -226,6 +231,7 @@ impl Tally {
         self.refusals += other.refusals;
         self.answers += other.answers;
         self.drops += other.drops;
+        self.timeouts += other.timeouts;
         self.direct_blocked_10013 += other.direct_blocked_10013;
         self.third_party_8047 += other.third_party_8047;
         if other.dropped_ago.is_some()
@@ -236,6 +242,14 @@ impl Tally {
             self.dropped_host = other.dropped_host.clone();
         }
         self.dropped_ago = newer(self.dropped_ago, other.dropped_ago);
+        if other.timeout_ago.is_some()
+            && newer(self.timeout_ago, other.timeout_ago) == other.timeout_ago
+        {
+            self.timeout_host = other.timeout_host.clone();
+        } else if self.timeout_host.is_none() {
+            self.timeout_host = other.timeout_host.clone();
+        }
+        self.timeout_ago = newer(self.timeout_ago, other.timeout_ago);
         self.direct_blocked_ago = newer(self.direct_blocked_ago, other.direct_blocked_ago);
         self.third_party_8047_ago = newer(self.third_party_8047_ago, other.third_party_8047_ago);
         // The host goes with whichever event is newer - an unplaceable one
@@ -383,9 +397,16 @@ fn tally(
         }
         let answered = is_answer(line);
         let dropped = is_stream_drop(line);
+        let timeout = parse_gate_timeout(line);
         let direct_blocked = is_direct_blocked_10013(line);
         let third_party_8047 = is_third_party_8047(line);
-        if refusals == 0 && !answered && !dropped && !direct_blocked && !third_party_8047 {
+        if refusals == 0
+            && !answered
+            && !dropped
+            && timeout.is_none()
+            && !direct_blocked
+            && !third_party_8047
+        {
             continue;
         }
         let ago = now.and_then(|now| {
@@ -407,6 +428,14 @@ fn tally(
                 drops: 1,
                 dropped_ago: ago,
                 dropped_host: context.host.clone(),
+                ..Tally::default()
+            });
+        }
+        if let Some((host, _)) = timeout {
+            out.add(Tally {
+                timeouts: 1,
+                timeout_ago: ago,
+                timeout_host: Some(host.to_string()),
                 ..Tally::default()
             });
         }
@@ -484,6 +513,36 @@ fn is_third_party_8047(line: &[u8]) -> bool {
             || contains_ci(line, b"fetchavailablemodels")
             || contains_ci(line, b"onboarduser")
             || contains_ci(line, b"actively refused"))
+}
+
+/// Matches Go client request timeouts against one of the core gate hosts.
+/// Excludes `127.0.0.1:8047` / `localhost:8047` (reported separately as a third-party proxy).
+fn parse_gate_timeout(line: &[u8]) -> Option<(&'static str, bool)> {
+    if contains_ci(line, b"127.0.0.1:8047") || contains_ci(line, b"localhost:8047") {
+        return None;
+    }
+    const GATE_HOSTS: [&str; 3] = [
+        "daily-cloudcode-pa.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+        "aicode.googleapis.com",
+    ];
+    const TIMEOUT_MARKERS: [&str; 4] = [
+        "context deadline exceeded",
+        "client.timeout exceeded",
+        "tls handshake timeout",
+        "i/o timeout",
+    ];
+    let host = GATE_HOSTS
+        .iter()
+        .copied()
+        .find(|h| contains_ci(line, h.as_bytes()))?;
+    if !TIMEOUT_MARKERS
+        .iter()
+        .any(|m| contains_ci(line, m.as_bytes()))
+    {
+        return None;
+    }
+    Some((host, contains_ci(line, b"proxyconnect")))
 }
 
 /// Whether a line is one failed generation attempt the connection died under.
@@ -763,6 +822,16 @@ pub struct History {
     pub direct_blocked_10013: Option<Sighting>,
     /// Third-party local endpoint/proxy on port 8047 inside `recent`.
     pub third_party_8047: Option<Sighting>,
+    /// Newest gate-host request timeout (`context deadline exceeded`, etc.) inside `recent`.
+    pub gate_timeout: Option<GateTimeout>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateTimeout {
+    pub ago: Duration,
+    pub count: usize,
+    pub host: String,
+    pub via_proxy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -882,6 +951,7 @@ fn history_at(
             let account_location = is_no_subscription_error(line.as_bytes());
             let direct_blocked = is_direct_blocked_10013(line.as_bytes());
             let third_party_8047 = is_third_party_8047(line.as_bytes());
+            let gate_timeout = parse_gate_timeout(line.as_bytes());
             if refusals == 0
                 && !answered
                 && !dropped
@@ -891,6 +961,7 @@ fn history_at(
                 && !account_location
                 && !direct_blocked
                 && !third_party_8047
+                && gate_timeout.is_none()
             {
                 continue;
             }
@@ -960,6 +1031,23 @@ fn history_at(
             }
             if third_party_8047 && ago <= recent {
                 bump(&mut out.third_party_8047, ago, 1);
+            }
+            if let Some((host, via_proxy)) = gate_timeout {
+                if ago <= recent {
+                    let newest = out.gate_timeout.as_ref().is_none_or(|t| ago <= t.ago);
+                    let entry = out.gate_timeout.get_or_insert_with(|| GateTimeout {
+                        ago,
+                        count: 0,
+                        host: host.to_string(),
+                        via_proxy,
+                    });
+                    entry.count += 1;
+                    if newest {
+                        entry.ago = ago;
+                        entry.host = host.to_string();
+                        entry.via_proxy = via_proxy;
+                    }
+                }
             }
         }
         if let Some(v) = newest_verification(&text, now, horizon) {
@@ -2268,5 +2356,105 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
         assert!(is_third_party_8047(fetch_models));
         assert!(!is_third_party_8047(via_proxy));
         assert!(!is_third_party_8047(ours));
+    }
+
+    #[test]
+    fn parse_gate_timeout_matches_deadline_and_excludes_canceled_and_8047() {
+        let screenshot = br#"Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": context deadline exceeded"#;
+        assert_eq!(
+            parse_gate_timeout(screenshot),
+            Some(("daily-cloudcode-pa.googleapis.com", false))
+        );
+        let client_timeout = br#"Post "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": Client.Timeout exceeded while awaiting headers"#;
+        assert_eq!(
+            parse_gate_timeout(client_timeout),
+            Some(("cloudcode-pa.googleapis.com", false))
+        );
+        let tls_timeout = br#"Post "https://aicode.googleapis.com/v1/foo": net/http: TLS handshake timeout"#;
+        assert_eq!(
+            parse_gate_timeout(tls_timeout),
+            Some(("aicode.googleapis.com", false))
+        );
+        let io_via_proxy = br#"Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": proxyconnect tcp: dial tcp 127.0.0.1:53129: i/o timeout"#;
+        assert_eq!(
+            parse_gate_timeout(io_via_proxy),
+            Some(("daily-cloudcode-pa.googleapis.com", true))
+        );
+        assert_eq!(
+            parse_gate_timeout(br#"Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": context canceled"#),
+            None
+        );
+        assert_eq!(
+            parse_gate_timeout(br#"Get "https://storage.googleapis.com/bucket": context deadline exceeded"#),
+            None
+        );
+        assert_eq!(
+            parse_gate_timeout(br#"Post "http://127.0.0.1:8047/daily-cloudcode-pa.googleapis.com": context deadline exceeded"#),
+            None
+        );
+    }
+
+    #[test]
+    fn history_and_tally_track_gate_timeouts() {
+        let Some(now) = crate::utils::local_clock() else {
+            return;
+        };
+        if now.second_of_day < 3600 {
+            return;
+        }
+        let stamp = |back: u32| {
+            let sod = now.second_of_day - back;
+            format!(
+                "E{:02}{:02} {:02}:{:02}:{:02}.123456 1 x.go:1] ",
+                now.month,
+                now.day,
+                sod / 3600,
+                (sod / 60) % 60,
+                sod % 60
+            )
+        };
+        let path = temp_log("gate-timeout");
+        append(
+            &path,
+            &format!(
+                "{}Post \"https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": context deadline exceeded\n",
+                stamp(1200)
+            ),
+        );
+        append(
+            &path,
+            &format!(
+                "{}Post \"https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": context deadline exceeded\n",
+                stamp(120)
+            ),
+        );
+        append(
+            &path,
+            &format!(
+                "{}Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": proxyconnect tcp: i/o timeout\n",
+                stamp(40)
+            ),
+        );
+
+        let h = history(
+            std::slice::from_ref(&path),
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+        );
+        let t = h.gate_timeout.expect("timeout inside recent window");
+        assert_eq!(t.count, 2);
+        assert_eq!(t.host, "daily-cloudcode-pa.googleapis.com");
+        assert!(t.via_proxy);
+        assert!((35..=55).contains(&t.ago.as_secs()), "{:?}", t.ago);
+
+        let mut ctx = LogContext::default();
+        let (_, tal) = scan(&path, Some(0), Some(now), &mut ctx);
+        assert_eq!(tal.timeouts, 3);
+        assert_eq!(
+            tal.timeout_host.as_deref(),
+            Some("daily-cloudcode-pa.googleapis.com")
+        );
+        assert!(tal.timeout_ago.is_some());
+        let _ = fs::remove_file(&path);
     }
 }

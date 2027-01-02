@@ -72,6 +72,7 @@ struct Transition {
     inspect_apps: Vec<PaidApp>,
     enable_mode: bool,
     web: WebTransition,
+    reset_hosts: bool,
 }
 
 #[cfg(windows)]
@@ -126,7 +127,10 @@ enum ResultValue {
     ConnectCode(crate::paid::ConnectCode),
     License(crate::paid::License),
     #[cfg(windows)]
-    Inspected(Vec<&'static str>),
+    Inspected {
+        running: Vec<&'static str>,
+        hosts_issue: Option<crate::hosts_pin::HostsIssue>,
+    },
     #[cfg(windows)]
     Applied(Option<String>),
 }
@@ -140,6 +144,8 @@ pub(super) struct PaidActivation {
     pending_transition: Option<Transition>,
     #[cfg(windows)]
     confirm: Option<(Transition, Vec<&'static str>)>,
+    #[cfg(windows)]
+    hosts_confirm: Option<(Transition, crate::hosts_pin::HostsIssue, Vec<&'static str>)>,
     next_check: Option<Instant>,
     last_check: Option<Instant>,
     was_focused: bool,
@@ -360,6 +366,7 @@ impl PaidActivation {
             inspect_apps,
             enable_mode,
             web,
+            reset_hosts: false,
         });
         self.launch(
             if skip_inspect {
@@ -429,6 +436,16 @@ impl PaidActivation {
             .pending_transition
             .as_ref()
             .map_or(WebTransition::Keep, |t| t.web);
+        #[cfg(windows)]
+        let enable_mode = self
+            .pending_transition
+            .as_ref()
+            .is_none_or(|t| t.enable_mode);
+        #[cfg(windows)]
+        let reset_hosts = self
+            .pending_transition
+            .as_ref()
+            .is_some_and(|t| t.reset_hosts);
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let thread = std::thread::Builder::new()
@@ -437,7 +454,17 @@ impl PaidActivation {
                 let result = match action {
                     #[cfg(windows)]
                     Action::Inspect => crate::paid_windows::running_for(&inspect_apps)
-                        .map(ResultValue::Inspected)
+                        .map(|running| {
+                            let hosts_issue = if enable_mode {
+                                crate::paid_windows::hosts_issue_for_transition(&apply_apps)
+                            } else {
+                                None
+                            };
+                            ResultValue::Inspected {
+                                running,
+                                hosts_issue,
+                            }
+                        })
                         .map_err(DeviceError::from),
                     #[cfg(windows)]
                     Action::Apply => {
@@ -449,7 +476,9 @@ impl PaidActivation {
                             &apply_apps,
                             web_transition,
                             had_new_apps,
-                            crate::paid_windows::transition_apps_with_report,
+                            |apps| {
+                                crate::paid_windows::transition_apps_with_options(apps, reset_hosts)
+                            },
                             || crate::browser_web::set_mode(crate::browser_web::Mode::Paid),
                             crate::browser_web::enable_paid_verified,
                             crate::browser_web::disable_paid,
@@ -570,12 +599,18 @@ impl PaidActivation {
                     self.note = None;
                 }
                 #[cfg(windows)]
-                Ok(ResultValue::Inspected(running)) => {
-                    if running.is_empty() {
+                Ok(ResultValue::Inspected {
+                    running,
+                    hosts_issue,
+                }) => {
+                    if let Some(issue) = hosts_issue {
+                        if let Some(transition) = self.pending_transition.take() {
+                            self.hosts_confirm = Some((transition, issue, running));
+                        }
+                    } else if running.is_empty() {
                         self.launch(Action::Apply, ctx);
                         return;
-                    }
-                    if let Some(transition) = self.pending_transition.take() {
+                    } else if let Some(transition) = self.pending_transition.take() {
                         self.confirm = Some((transition, running));
                     }
                 }
@@ -633,6 +668,23 @@ impl PaidActivation {
                         self.open_store_after_register = false;
                     }
                     #[cfg(windows)]
+                    if matches!(action, Action::Apply)
+                        && self
+                            .pending_transition
+                            .as_ref()
+                            .is_some_and(|t| t.enable_mode && !t.reset_hosts)
+                    {
+                        if let Some(issue) = crate::hosts_pin::issue_from_error(&error) {
+                            crate::portable_log::write("paid-ui", &error);
+                            self.pending_logs.push(error);
+                            let transition = self.pending_transition.take().unwrap();
+                            self.gateway_note = None;
+                            self.note = None;
+                            self.hosts_confirm = Some((transition, issue, Vec::new()));
+                            return;
+                        }
+                    }
+                    #[cfg(windows)]
                     {
                         if matches!(action, Action::Inspect | Action::Apply) {
                             self.pending_transition = None;
@@ -658,7 +710,7 @@ impl PaidActivation {
         let now = Instant::now();
         let awaiting = self.awaiting_issue_until.is_some_and(|until| until > now);
         #[cfg(windows)]
-        if self.confirm.is_some() {
+        if self.confirm.is_some() || self.hosts_confirm.is_some() {
             return;
         }
         if self.device.is_some()
@@ -887,6 +939,63 @@ impl PaidActivation {
 
     #[cfg(windows)]
     pub(super) fn dialog(&mut self, ctx: &egui::Context) {
+        if let Some((transition, issue, running)) = &self.hosts_confirm {
+            let mut transition = transition.clone();
+            let issue = *issue;
+            let running = running.clone();
+            let dialog =
+                egui::Modal::new(egui::Id::new("paid-hosts-corrupted-confirmation")).show(ctx, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.heading("Файл hosts повреждён");
+                    let reason = match issue {
+                        crate::hosts_pin::HostsIssue::NulBytes => {
+                            "В системном файле C:\\Windows\\System32\\drivers\\etc\\hosts обнаружены нулевые байты (обычно из-за сбоя системы или сторонней программы)."
+                        }
+                        crate::hosts_pin::HostsIssue::ControlGarbage => {
+                            "В системном файле C:\\Windows\\System32\\drivers\\etc\\hosts обнаружены повреждённые (мусорные) символы."
+                        }
+                        crate::hosts_pin::HostsIssue::InvalidUtf16 => {
+                            "Системный файл C:\\Windows\\System32\\drivers\\etc\\hosts сохранён в повреждённой кодировке UTF-16."
+                        }
+                    };
+                    ui.label(reason);
+                    ui.label(
+                        "Из-за этого AI Unlocker не может безопасно обновить настройки DNS и включить PAID.",
+                    );
+                    ui.label(
+                        "Можно вернуть файл hosts в эталонное состояние Windows, чтобы всё заработало, или не включать PAID. Прежний файл сохранится рядом как hosts.ag-unlocker.bak.",
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        (
+                            ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new("Восстановить hosts и включить PAID")
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(28, 106, 63)),
+                            )
+                            .clicked(),
+                            ui.button("Не включать PAID").clicked(),
+                        )
+                    })
+                    .inner
+                });
+            if dialog.inner.0 {
+                self.hosts_confirm = None;
+                transition.reset_hosts = true;
+                if running.is_empty() {
+                    self.pending_transition = Some(transition);
+                    self.launch(Action::Apply, ctx);
+                } else {
+                    self.confirm = Some((transition, running));
+                }
+            } else if dialog.inner.1 || dialog.should_close() {
+                self.hosts_confirm = None;
+                self.note = Some("Включение PAID отменено: файл hosts не изменялся.".into());
+            }
+            return;
+        }
         let Some((transition, names)) = &self.confirm else {
             return;
         };
@@ -1145,5 +1254,81 @@ mod tests {
             res,
             Ok(Some("desktop warn\nРасширение в браузере: file locked".into()))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inspected_corrupted_hosts_opens_recovery_modal_without_applying() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(ResultValue::Inspected {
+            running: vec!["Antigravity IDE"],
+            hosts_issue: Some(crate::hosts_pin::HostsIssue::NulBytes),
+        }))
+        .unwrap();
+        let mut activation = PaidActivation {
+            pending: Some((Action::Inspect, rx)),
+            pending_transition: Some(Transition {
+                desired: vec![PaidApp::AntigravityIde],
+                inspect_apps: vec![PaidApp::AntigravityIde],
+                enable_mode: true,
+                web: WebTransition::Keep,
+                reset_hosts: false,
+            }),
+            ..PaidActivation::default()
+        };
+        activation.tick(&ctx);
+        assert!(activation.pending.is_none());
+        assert!(activation.confirm.is_none());
+        let (transition, issue, running) = activation.hosts_confirm.expect("hosts modal must open");
+        assert_eq!(issue, crate::hosts_pin::HostsIssue::NulBytes);
+        assert_eq!(running, vec!["Antigravity IDE"]);
+        assert!(!transition.reset_hosts);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_hosts_error_opens_recovery_modal_only_before_reset_attempt() {
+        let ctx = egui::Context::default();
+        let err = crate::hosts_pin::HostsIssue::NulBytes.error_message().to_string();
+
+        // First attempt (reset_hosts == false): opens recovery modal, clears note.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err(DeviceError::Other(err.clone()))).unwrap();
+        let mut activation = PaidActivation {
+            pending: Some((Action::Apply, rx)),
+            pending_transition: Some(Transition {
+                desired: vec![PaidApp::AntigravityDesktop],
+                inspect_apps: Vec::new(),
+                enable_mode: true,
+                web: WebTransition::Keep,
+                reset_hosts: false,
+            }),
+            ..PaidActivation::default()
+        };
+        activation.tick(&ctx);
+        assert!(activation.note.is_none());
+        let (transition, issue, running) = activation.hosts_confirm.expect("hosts modal must open");
+        assert_eq!(issue, crate::hosts_pin::HostsIssue::NulBytes);
+        assert!(running.is_empty());
+        assert!(!transition.reset_hosts);
+
+        // Retry after user already confirmed reset (reset_hosts == true): reports error normally.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err(DeviceError::Other(err.clone()))).unwrap();
+        let mut activation = PaidActivation {
+            pending: Some((Action::Apply, rx)),
+            pending_transition: Some(Transition {
+                desired: vec![PaidApp::AntigravityDesktop],
+                inspect_apps: Vec::new(),
+                enable_mode: true,
+                web: WebTransition::Keep,
+                reset_hosts: true,
+            }),
+            ..PaidActivation::default()
+        };
+        activation.tick(&ctx);
+        assert!(activation.hosts_confirm.is_none());
+        assert_eq!(activation.note.as_deref(), Some(err.as_str()));
     }
 }
