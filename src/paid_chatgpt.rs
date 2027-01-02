@@ -1207,7 +1207,7 @@ fn image_in_verified_package(image: &Path, packages: &[Package]) -> bool {
 
 const SKYDIVE_EXE_NAME: &str = "Skydive.exe";
 const SKYDIVE_RELAUNCH_COOLDOWN: Duration = Duration::from_secs(15);
-const SKYDIVE_TEMP_ENV_WAIT: Duration = Duration::from_secs(8);
+const SKYDIVE_TEMP_ENV_WAIT: Duration = Duration::from_secs(15);
 const SKYDIVE_PROXY_ENV_KEYS: [&str; 5] = [
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -1835,13 +1835,26 @@ pub(super) fn launch_cockpit_relaunch() -> Result<(), String> {
                 spec.exe.display()
             ));
         }
-        let aumid_ok = verified.iter().any(|pkg| {
+        let Some(pkg) = verified.iter().find(|pkg| {
             skydive_aumid_for_package(pkg).is_some_and(|want| want.eq_ignore_ascii_case(aumid))
-        });
-        if !aumid_ok {
+        }) else {
             return Err(format!("Отклонён неподтверждённый AUMID Skydive: {aumid}"));
-        }
-        return spawn_skydive_aumid(aumid);
+        };
+        let chatgpt_exe = pkg.executable()?;
+        let alias = pkg.launch_alias();
+        let pkg_aumid = pkg
+            .app_id
+            .as_deref()
+            .map(|id| (pkg.family.as_str(), id));
+        return spawn_packaged(
+            &chatgpt_exe,
+            alias.as_deref(),
+            pkg_aumid,
+            state.port,
+            &["--open-skydive".to_owned()],
+            &[],
+            cockpit_tools_cdp_port(),
+        );
     }
     if !is_desktop_gui_image(&spec.exe) {
         return Err(format!("Отклонён недопустимый путь ChatGPT: {}", spec.exe.display()));
@@ -2478,7 +2491,28 @@ fn enforce_skydive_guard(
                         skydive_aumid: Some(aumid.clone()),
                     })
                 } else {
-                    spawn_skydive_aumid(&aumid)
+                    match packages.iter().find(|pkg| {
+                        skydive_aumid_for_package(pkg)
+                            .is_some_and(|want| want.eq_ignore_ascii_case(&aumid))
+                    }) {
+                        Some(pkg) => pkg.executable().and_then(|chatgpt_exe| {
+                            let alias = pkg.launch_alias();
+                            let pkg_aumid = pkg
+                                .app_id
+                                .as_deref()
+                                .map(|id| (pkg.family.as_str(), id));
+                            spawn_packaged(
+                                &chatgpt_exe,
+                                alias.as_deref(),
+                                pkg_aumid,
+                                paid_port,
+                                &["--open-skydive".to_owned()],
+                                &[],
+                                cockpit_tools_cdp_port(),
+                            )
+                        }),
+                        None => spawn_skydive_aumid(&aumid),
+                    }
                 };
                 if let Err(e) = launch_res {
                     guard.last_skydive_relaunch = Some(Instant::now());
@@ -2694,6 +2728,21 @@ pub(super) fn enforce_launch_guard(guard: &mut LaunchGuard, log: &dyn Fn(&str)) 
                     };
                     terminate_process_tree(pid, &snapshot, true);
                     terminated = true;
+                    let opens_skydive = relaunch_args
+                        .iter()
+                        .any(|arg| arg.eq_ignore_ascii_case("--open-skydive"));
+                    let skydive_env_guard = if opens_skydive {
+                        let paid_url = crate::proxy::url_at(paid_port);
+                        match SkydiveTempEnvGuard::enter(&paid_url, log) {
+                            Ok(g) => Some(g),
+                            Err(e) => {
+                                log(&format!("Skydive temp env setup skipped on --open-skydive: {e}"));
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let launch_res = if in_service_session() {
                         spawn_cockpit_relaunch_in_user_session(&CockpitRelaunchSpec {
                             exe: image.clone(),
@@ -2720,6 +2769,39 @@ pub(super) fn enforce_launch_guard(guard: &mut LaunchGuard, log: &dyn Fn(&str)) 
                     match launch_res {
                         Ok(()) => {
                             guard.last_relaunch = Some(Instant::now());
+                            if let Some(env_guard) = skydive_env_guard {
+                                let deadline = Instant::now() + SKYDIVE_TEMP_ENV_WAIT;
+                                let mut seen_skydive = None;
+                                while Instant::now() < deadline {
+                                    std::thread::sleep(Duration::from_millis(200));
+                                    let Some(fresh) = snapshot_processes() else {
+                                        continue;
+                                    };
+                                    for &(new_pid, _, ref name) in &fresh {
+                                        if name == "skydive.exe"
+                                            && skydive_has_paid_proxy(new_pid, &fresh, paid_port)
+                                                == Some(true)
+                                        {
+                                            seen_skydive = Some(new_pid);
+                                            break;
+                                        }
+                                    }
+                                    if seen_skydive.is_some() {
+                                        std::thread::sleep(Duration::from_millis(500));
+                                        break;
+                                    }
+                                }
+                                drop(env_guard);
+                                match seen_skydive {
+                                    Some(spid) => log(&format!(
+                                        "Started Skydive (pid={spid}) with temporary PAID proxy env via --open-skydive"
+                                    )),
+                                    None => log(&format!(
+                                        "Relaunched --open-skydive but Skydive PAID PID was not confirmed within {}s; HKCU\\Environment restored",
+                                        SKYDIVE_TEMP_ENV_WAIT.as_secs()
+                                    )),
+                                }
+                            }
                             if is_cockpit {
                                 log(&format!(
                                     "Relaunched Cockpit Tools ChatGPT Desktop (old pid={pid}) in PAID mode"
