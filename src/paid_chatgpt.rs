@@ -1684,7 +1684,7 @@ pub struct LaunchGuard {
     prompt_open: Arc<AtomicBool>,
     last_relaunch: Option<Instant>,
     last_skydive_relaunch: Option<Instant>,
-    skydive_wfp_warned: HashSet<String>,
+    skydive_wfp_checked: HashSet<(String, String)>,
     skydive_peb_warned: HashSet<u32>,
 }
 
@@ -2343,14 +2343,16 @@ fn skydive_has_paid_proxy(
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn check_skydive_wfp_udp(guard: &mut LaunchGuard, image: &Path, receipt: &str, log: &dyn Fn(&str)) {
-    let key = super::strip_extended_prefix(image);
-    if guard.skydive_wfp_warned.contains(&key) {
+    let key = (super::strip_extended_prefix(image), receipt.to_owned());
+    if guard.skydive_wfp_checked.contains(&key) {
         return;
     }
     match crate::paid_firewall::receipt_allows_udp(receipt, image) {
-        Ok(true) => {}
+        Ok(true) => {
+            guard.skydive_wfp_checked.insert(key);
+        }
         Ok(false) => {
-            guard.skydive_wfp_warned.insert(key);
+            guard.skydive_wfp_checked.insert(key);
             log(&format!(
                 "Skydive WFP UDP permit missing for {}; refresh ChatGPT Desktop PAID protection",
                 image.display()
@@ -2373,7 +2375,7 @@ fn check_skydive_wfp_udp(guard: &mut LaunchGuard, image: &Path, receipt: &str, l
             }
         }
         Err(e) => {
-            guard.skydive_wfp_warned.insert(key);
+            guard.skydive_wfp_checked.insert(key);
             log(&format!("Skydive WFP UDP check failed ({}): {e}", image.display()));
         }
     }
